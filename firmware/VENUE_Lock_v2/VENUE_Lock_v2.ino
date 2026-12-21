@@ -29,7 +29,7 @@ extern "C" {
 #include <user_interface.h>
 }
 
-#define FW_VERSION      "2.5.0"     // mude a cada nova versão antes de exportar o .bin
+#define FW_VERSION      "2.5.1"     // mude a cada nova versão antes de exportar o .bin
 
 // ============================ CONFIGURAÇÃO FIXA ==============================
 // Gravada no firmware: o instalador NÃO vê nem altera. No portal do ESP só
@@ -1229,7 +1229,9 @@ void loop() {
       digitalWrite(RELAY_GPIO, relayTestAh ? LOW : HIGH);  // desenergiza
       relayOn = false;
     }
-    if (provisioned() && now - portalActivity > PORTAL_IDLE_MS) { LOGF("[portal] ocioso: reiniciando"); ESP.restart(); }
+    // millis() atual: o botão e as páginas do portal atualizam portalActivity depois de "now"
+    // (com "now" a conta dava negativo e o ESP reiniciava na hora, voltando para a rede antiga)
+    if (provisioned() && millis() - portalActivity > PORTAL_IDLE_MS) { LOGF("[portal] ocioso: reiniciando"); ESP.restart(); }
     return;
   }
 
@@ -1238,7 +1240,7 @@ void loop() {
   if (mdnsUp) MDNS.update();
   if (!wsAuthed) {
     // Sem servidor: tentativas cada vez mais espaçadas (5 s -> 15 s -> 30 s)
-    uint32_t off = now - lastLinkMs, want = off < 60000 ? 5000 : off < 300000 ? 15000 : 30000;
+    uint32_t off = millis() - lastLinkMs, want = off < 60000 ? 5000 : off < 300000 ? 15000 : 30000;
     if (want != wsRetryMs) { wsRetryMs = want; ws.setReconnectInterval(want); }
   } else if (wsRetryMs != 5000) { wsRetryMs = 5000; ws.setReconnectInterval(5000); }
   bool localPriority = !wsAuthed && localActiveUntil && (int32_t)(localActiveUntil - now) > 0;
