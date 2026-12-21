@@ -30,6 +30,7 @@ import sys
 import threading
 import time
 import unicodedata
+import collections
 import csv
 import gzip
 import io
@@ -44,7 +45,7 @@ except ImportError:
     sys.stderr.write("aiohttp não instalado: pip install 'aiohttp>=3.9'\n")
     sys.exit(2)
 
-VERSION = "3.1.5"
+VERSION = "3.2.0"
 LOG = logging.getLogger("venuelock")
 
 USER_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
@@ -65,7 +66,7 @@ TELEGRAM_API = os.environ.get("VENUELOCK_TELEGRAM_API", "https://api.telegram.or
 ROLES = ("admin", "owner", "operator")
 SCHED_ACTIONS = ("block", "unblock", "lock", "unlock")
 DEFAULT_ALERTS = {"offline_min": 5, "unlocked_min": 30, "refused": True, "ota_fail": True,
-                  "memory": True, "reboot": True, "server": True}
+                  "memory": True, "reboot": True, "server": True, "power": True, "network": True}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -125,6 +126,13 @@ DEVICE_MIGRATIONS = [
     ("boot_hist", "TEXT"),       # caixa-preta do ESP (firmware 2.6.6+): últimos reinícios, JSON
     ("boot_quick", "INTEGER"),   # reinícios seguidos com menos de 60 s ligado
     ("boot_seq", "INTEGER"),     # reinícios desde a última falta de energia
+    ("vcc", "INTEGER"),          # tensão da fonte em mV (firmware 2.6.8+)
+    ("vcc_min", "INTEGER"),      # menor tensão desde que ligou
+    ("vcc_relay", "TEXT"),       # última medição ao mudar o relé: {"b":antes,"m":mínimo,"on":ligou,"ts":quando}
+    ("wifi_drops", "INTEGER"),   # quedas de Wi-Fi desde que ligou
+    ("rssi_avg", "REAL"),        # média móvel do sinal
+    ("weak_since", "REAL"),      # sinal fraco (média < -80 dBm) desde
+    ("lat_ms", "INTEGER"),       # tempo até o ESP confirmar o último comando
     ("armed_at", "REAL"),
     ("unlock_alerted", "INTEGER NOT NULL DEFAULT 0"),
     ("mem_alerted", "INTEGER NOT NULL DEFAULT 0"),
@@ -337,7 +345,8 @@ class Store:
                    "api_token", "open_value", "auto_update", "ota_ver", "ota_at", "blocked", "ota_gz", "ota_nogz",
                    "heap", "heap_min", "maxblk", "uptime", "beta",
                    "armed_at", "unlock_alerted", "mem_alerted",
-                   "active_high", "ap_name", "wifi_ssid", "notes", "boot_hist", "boot_quick", "boot_seq"}
+                   "active_high", "ap_name", "wifi_ssid", "notes", "boot_hist", "boot_quick", "boot_seq",
+                   "vcc", "vcc_min", "vcc_relay", "wifi_drops", "rssi_avg", "weak_since", "lat_ms"}
         if set(f) - allowed:
             raise ValueError(f"campos inválidos: {set(f) - allowed}")
         if f:
@@ -351,8 +360,27 @@ class Store:
         if not self.one("SELECT id FROM outages WHERE device_id=? AND ended IS NULL", (did,)):
             self.x("INSERT INTO outages(device_id,started,reason) VALUES(?,?,?)", (did, time.time(), reason))
 
-    def close_outage(self, did: int) -> None:
+    def close_outage(self, did: int) -> float | None:
+        """Fecha a queda aberta e devolve quanto tempo durou (s)."""
+        o = self.one("SELECT started FROM outages WHERE device_id=? AND ended IS NULL", (did,))
         self.x("UPDATE outages SET ended=? WHERE device_id=? AND ended IS NULL", (time.time(), did))
+        return time.time() - o["started"] if o else None
+
+
+def availability(st: "Store | None", d: dict, days: int = 30) -> dict:
+    """% do tempo online nos últimos N dias (desde o cadastro, se mais novo) e quantas quedas."""
+    if st is None:
+        return {}
+    now = time.time()
+    start = max(now - days * 86400, d.get("created_at") or now)
+    span = now - start
+    if span < 600:
+        return {"avail": None, "drops30": 0}
+    rows = st.q("SELECT started, ended FROM outages WHERE device_id=? AND (ended IS NULL OR ended>?)", (d["id"], start))
+    down = sum(min(r["ended"] or now, now) - max(r["started"], start) for r in rows)
+    wifi = st.one("SELECT COUNT(*) n FROM events WHERE device_id=? AND kind='wifi_caiu' AND ts>?", (d["id"], now - 86400))
+    return {"avail": round(max(0.0, 100 * (1 - down / span)), 2), "drops30": len(rows),
+            "avail_days": round(span / 86400, 1), "wifi_day": wifi["n"] if wifi else 0}
 
 
 # ----------------------------------------------------------------------------- live hub
@@ -371,7 +399,10 @@ class DevConn:
 
 
 class Hub:
-    def __init__(self) -> None:
+    def __init__(self, st: "Store | None" = None) -> None:
+        self.st = st
+        self.console: dict[int, collections.deque] = {}  # console remoto: id -> (seq, ts, linha)
+        self.con_seq = itertools.count(1)
         self.conns: dict[int, DevConn] = {}
         self.uis: dict[web.WebSocketResponse, dict] = {}
         self.portal: dict[int, float] = {}  # configuração aberta pelo app: id -> quando fecha sozinha
@@ -381,7 +412,13 @@ class Hub:
                                "armed", "fw", "ip", "host", "rssi", "boot", "last_seen", "created_at",
                                "api_token", "open_value", "auto_update", "blocked",
                                "heap", "heap_min", "maxblk", "uptime", "beta",
-                               "active_high", "ap_name", "wifi_ssid", "notes", "boot_quick", "boot_seq")}
+                               "active_high", "ap_name", "wifi_ssid", "notes", "boot_quick", "boot_seq",
+                               "vcc", "vcc_min", "wifi_drops", "rssi_avg", "lat_ms")}
+        try:
+            v["vcc_relay"] = json.loads(d["vcc_relay"]) if d.get("vcc_relay") else None
+        except ValueError:
+            v["vcc_relay"] = None
+        v.update(availability(self.st, d))
         try:
             v["boot_hist"] = json.loads(d["boot_hist"]) if d.get("boot_hist") else []
         except ValueError:
@@ -744,6 +781,7 @@ async def esp_request(app: web.Application, d: dict, a: str, extra: dict | None 
 ESP_ERRORS = {
     "offline": "dispositivo offline: precisa estar online para isso",
     "timeout": "o dispositivo não respondeu a tempo",
+    "memoria": "pouca memória livre no dispositivo agora: tente de novo em instantes",
     "acao_invalida": "este dispositivo precisa do firmware 2.6.0 ou mais novo (Atualizar fw)",
     "portal_ativo": "o dispositivo está em modo configuração",
     "wifi_em_teste": "já existe uma troca de Wi-Fi em andamento",
@@ -770,11 +808,15 @@ async def send_cmd(app: web.Application, d: dict, a: str, source: str, detail: s
     if c is None:
         st.event(d["id"], a, source, "recusado: offline" + suffix)
         return "offline"
+    t0 = time.time()  # hora do registro = quando o comando saiu (não quando a confirmação chegou)
     err, _ = await esp_request(app, d, a, extra)
     if err == "timeout":
-        st.event(d["id"], a, source, "sem confirmação" + suffix)
+        st.event(d["id"], a, source, "sem confirmação" + suffix, ts=t0)
         return "timeout"
-    st.event(d["id"], a, source, ("ok" if not err else f"recusado: {err}") + suffix)
+    lat = time.time() - t0
+    st.update_device(d["id"], lat_ms=int(lat * 1000))
+    slow = f" · confirmou em {lat:.1f} s".replace(".", ",") if lat >= 1.5 else ""
+    st.event(d["id"], a, source, ("ok" if not err else f"recusado: {err}") + slow + suffix, ts=t0)
     LOG.info("cmd %s -> %s (%s): %s", a, d["uuid"], source, err or "ok")
     return err
 
@@ -840,6 +882,31 @@ async def h_device_scan(request: web.Request) -> web.Response:
         raise esp_fail(err)
     nets = res.get("nets") if isinstance(res.get("nets"), dict) else {}
     return web.json_response({"nets": nets.get("nets", []) if isinstance(nets, dict) else []})
+
+
+async def h_device_console(request: web.Request) -> web.Response:
+    """POST {on: bool}: abre (5 min) ou fecha o console remoto. GET ?after=N: linhas novas."""
+    hub = request.app[HUB]
+    if request.method == "GET":
+        _, d = owned_device(request, manage=False)
+        try:
+            after = int(request.query.get("after", "0"))
+        except ValueError:
+            after = 0
+        lines = [{"n": n, "ts": ts, "l": l} for n, ts, l in hub.console.get(d["id"], ()) if n > after]
+        return web.json_response({"lines": lines[-300:], "online": d["id"] in hub.conns})
+    u, d = owned_device(request)
+    if ver_tuple(d.get("fw")) < (2, 6, 8):
+        raise fail(web.HTTPConflict, "console remoto precisa do firmware 2.6.8 ou mais novo")
+    on = bool((await body_json(request)).get("on", True))
+    q = hub.console.setdefault(d["id"], collections.deque(maxlen=400))
+    if on:  # antes do pedido: as linhas do ESP chegam logo depois e ficam na ordem certa
+        q.append((next(hub.con_seq), time.time(), f"— console aberto por {u['username']} (fecha sozinho em 5 min) —"))
+    err, _ = await esp_request(request.app, d, "console", {"ms": 300000 if on else 0})
+    if err:
+        q.append((next(hub.con_seq), time.time(), f"✖ {ESP_ERRORS.get(err, err)}"))
+        raise esp_fail(err)
+    return web.json_response({"ok": True, "until": time.time() + 300 if on else 0})
 
 
 async def h_device_factory(request: web.Request) -> web.Response:
@@ -1003,6 +1070,8 @@ async def maybe_ota(app: web.Application, d: dict, force: bool = False) -> str:
         return "já atualizado"
     if ver_tuple(d["fw"]) > ver_tuple(fw["version"]) and not fw["rollback"]:
         return f"dispositivo já tem versão mais nova ({d['fw']})"
+    if fw["stage"] == "pausado" and not force:
+        return "atualização pausada depois de falhas (Conta -> Firmware -> Retomar)"
     if fw["stage"] == "teste" and not d["beta"] and not force:
         return "versão em teste: aguardando 'Liberar para todos'"
     if not force:
@@ -1029,7 +1098,7 @@ async def h_fw_list(request: web.Request) -> web.Response:
     if not u["is_admin"]:
         raise fail(web.HTTPForbidden, "apenas administradores")
     return web.json_response({"firmware": request.app[STORE].q(
-        "SELECT version, md5, size, created_at, published, stage, rollback FROM firmware ORDER BY created_at DESC LIMIT 20")})
+        "SELECT version, md5, size, created_at, published, stage, rollback, gz_size FROM firmware ORDER BY created_at DESC LIMIT 20")})
 
 
 async def push_ota_all(app: web.Application) -> int:
@@ -1054,7 +1123,7 @@ async def h_fw_publish(request: web.Request) -> web.Response:
     b = await body_json(request)
     stage = b.get("stage", "todos")
     if stage not in ("teste", "todos"):
-        raise ValueError("stage deve ser teste ou todos")
+        raise ValueError("stage deve ser teste ou todos")  # "pausado" só o servidor coloca
     cur = published_fw(st)
     rollback = 1 if cur and ver_tuple(ver) < ver_tuple(cur["version"]) else 0
     st.x("UPDATE firmware SET stage=?, rollback=? WHERE version=?", (stage, rollback, ver))
@@ -1181,7 +1250,8 @@ async def h_device_ota(request: web.Request) -> web.Response:
 # Categorias do log (filtro do app)
 EVENT_CATS = {
     "acesso": ("release", "relock", "lock", "unlock", "ignorado"),
-    "conexao": ("online", "offline", "srv_off", "queda_libera", "queda_fim", "ap_emerg", "boot", "pico", "loop", "wifi_ok", "wifi_falha"),
+    "conexao": ("online", "offline", "srv_off", "queda_libera", "queda_fim", "ap_emerg", "boot", "pico", "loop", "wifi_ok", "wifi_falha",
+                "wifi_caiu", "sinal_fraco", "wifi_instavel", "tensao"),
 }
 
 
@@ -1259,12 +1329,16 @@ async def handle_esp_msg(app: web.Application, c: DevConn, m: dict) -> None:
         if m.get("src") == "app":
             return  # o servidor já registrou esse comando (evita linha duplicada no log)
         ago = max(0, min(int(m.get("ago", 0)), 30 * 86400 * 1000))
+        det = str(m.get("d", ""))[:120]
+        if m.get("k") == "wifi_caiu":
+            det = wifi_drop_text(det)
         st.event(c.did, str(m.get("k", "?"))[:24], f"esp:{str(m.get('src', '?'))[:16]}",
-                 str(m.get("d", ""))[:120] or None, ts=time.time() - ago / 1000)
+                 det or None, ts=time.time() - ago / 1000)
         if m.get("k") == "boot":
             check_spike(st, c.did, str(m.get("d", "")), time.time() - ago / 1000)
         if m.get("k") == "ota_falha":
             ota_gz_failed(st, c.did, str(m.get("d", "")))
+            ota_maybe_pause(st, str(m.get("d", "")).split(" ")[0])
         if m.get("k") == "ota_falha" and "sem espaco" in str(m.get("d", "")):
             # Memória gravada com FS:64KB: OTA nunca vai caber. Para de tentar (cada tentativa desconecta).
             st.update_device(c.did, auto_update=0)
@@ -1276,10 +1350,77 @@ async def handle_esp_msg(app: web.Application, c: DevConn, m: dict) -> None:
         st.event(c.did, "ota_falha", "esp", str(m.get("e", ""))[:120])
     elif t == "ping":
         f: dict[str, Any] = {"last_seen": time.time(), "rssi": int(m.get("rssi", 0))}
-        for key, col in (("heap", "heap"), ("heapmin", "heap_min"), ("maxblk", "maxblk"), ("up", "uptime")):
+        for key, col in (("heap", "heap"), ("heapmin", "heap_min"), ("maxblk", "maxblk"), ("up", "uptime"),
+                         ("vcc", "vcc"), ("vmin", "vcc_min"), ("wd", "wifi_drops")):
             if isinstance(m.get(key), int):
                 f[col] = m[key]
+        d = st.device(c.did)
+        if d and f["rssi"] < 0:  # média móvel do sinal (pings a cada 1 min): ~10 min de memória
+            avg = f["rssi"] if d["rssi_avg"] is None else d["rssi_avg"] * 0.8 + f["rssi"] * 0.2
+            f["rssi_avg"] = round(avg, 1)
+            if avg < WEAK_RSSI:
+                if not d["weak_since"]:
+                    f["weak_since"] = time.time()
+            elif avg > WEAK_RSSI + 3 and d["weak_since"]:  # histerese: não fica alternando no limite
+                f["weak_since"] = None
         st.update_device(c.did, **f)
+    elif t == "vcc":  # tensão medida durante a mudança do relé (firmware 2.6.8+)
+        b, mn = m.get("b"), m.get("m")
+        if isinstance(b, int) and isinstance(mn, int) and 1500 < b < 4500 and 1500 < mn < 4500:
+            now = time.time()
+            st.update_device(c.did, vcc_relay=json.dumps({"b": b, "m": mn, "on": bool(m.get("on")), "ts": now}))
+            if (mn < VCC_LOW or b - mn > VCC_DROP) and not st.one(
+                    "SELECT 1 FROM events WHERE device_id=? AND kind='tensao' AND ts>?", (c.did, now - 3600)):
+                st.event(c.did, "tensao", "esp",
+                         f"fonte caiu de {b / 1000:.2f} V para {mn / 1000:.2f} V ao "
+                         f"{'trancar' if m.get('on') else 'liberar'}".replace(".", ",") +
+                         ". Fonte fraca, mau contato ou ímã puxando demais: confira a fonte (5 V, 1 A ou mais) e o diodo")
+    elif t == "log":  # console remoto
+        txt = str(m.get("l", ""))[:4000]
+        q = hub.console.setdefault(c.did, collections.deque(maxlen=400))
+        now = time.time()
+        if isinstance(m.get("drop"), int) and m["drop"]:
+            q.append((next(hub.con_seq), now, f"… {m['drop']} mensagem(ns) perdida(s) (buffer cheio)"))
+        for line in txt.splitlines():
+            if line.strip():
+                q.append((next(hub.con_seq), now, line[:200]))
+
+
+WEAK_RSSI = -80       # dBm: abaixo disso (média) o Wi-Fi do ponto é considerado fraco
+VCC_LOW, VCC_DROP = 2950, 300  # mV: fonte abaixo de 2,95 V ou queda maior que 0,3 V ao mudar o relé
+WIFI_REASONS = {1: "não especificado", 2: "autenticação expirou", 4: "inatividade", 8: "roteador desconectou",
+                15: "senha/handshake", 200: "sinal perdido (beacon)", 201: "rede sumiu", 202: "falha de autenticação",
+                203: "falha de associação", 204: "handshake expirou"}
+
+
+def wifi_drop_text(raw: str) -> str:
+    """'14s r200 -79dBm' (do ESP) -> texto legível."""
+    m = re.match(r"(\d+)s r(\d+) (-?\d+)dBm", raw)
+    if not m:
+        return raw
+    secs, reason, rssi = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    return (f"ficou {fmt_dur(secs)} sem Wi-Fi · {WIFI_REASONS.get(reason, f'motivo {reason}')}"
+            + (f" · sinal antes {rssi} dBm" if rssi else ""))
+
+
+def ota_maybe_pause(st: Store, ver: str) -> None:
+    """Para a liberação geral se 2+ dispositivos falharam 2 vezes cada na mesma versão
+    (a 1ª falha de cada um pode ser só a comprimida, que já tem volta automática)."""
+    fw = st.one("SELECT version, stage, created_at FROM firmware WHERE version=? AND published=1", (ver,))
+    if not fw or fw["stage"] != "todos":
+        return
+    bad = st.q("SELECT device_id, COUNT(*) n FROM events WHERE kind='ota_falha' AND detail LIKE ? AND ts>? "
+               "AND detail NOT LIKE '%sem espaco%' AND detail NOT LIKE '%heap%' GROUP BY device_id HAVING n>=2",
+               (ver + " %", fw["created_at"]))
+    ok = st.one("SELECT COUNT(DISTINCT device_id) n FROM events WHERE kind='ota_ok' AND detail LIKE ? AND ts>?",
+                ("% -> " + ver + "%", fw["created_at"]))["n"]
+    if len(bad) >= 2 and len(bad) > ok:
+        st.x("UPDATE firmware SET stage='pausado' WHERE version=?", (ver,))
+        msg = (f"atualização {ver} PAUSADA: {len(bad)} dispositivo(s) falharam e {ok} atualizaram. "
+               "Os demais continuam na versão atual. Confira e retome em Conta -> Firmware")
+        for r in bad[:1]:
+            st.event(r["device_id"], "ota_pausada", "servidor", msg)
+        LOG.warning(msg)
 
 
 def ota_gz_failed(st: Store, did: int, why: str, rebooted: bool = False) -> None:
@@ -1325,7 +1466,8 @@ def check_blackbox(st: Store, did: int, hello: dict) -> None:
         if isinstance(r, list) and len(r) >= 6 and all(isinstance(x, int) for x in r[:6]):
             recs.append({"reason": r[0], "exc": r[1], "epc": r[2] & 0xFFFFFFFF,
                          "up": None if r[3] < 0 else r[3], "stage": None if r[4] == 255 else r[4],
-                         "drel": None if r[5] == 255 else r[5]})
+                         "drel": None if r[5] == 255 else r[5],
+                         "vcc": r[6] if len(r) > 6 and isinstance(r[6], int) and r[6] > 0 else None})
     quick = hello.get("bq") if isinstance(hello.get("bq"), int) else 0
     prev = st.one("SELECT boot_seq FROM devices WHERE id=?", (did,))
     new_life = not prev or prev["boot_seq"] != hello.get("bs")  # reconexão sem reiniciar repete o mesmo hello
@@ -1426,14 +1568,28 @@ async def ws_esp(request: web.Request) -> web.WebSocketResponse:
         if applied:
             st.event(did, "config", "esp:portal", json.dumps(applied, ensure_ascii=False))
             LOG.info("esp %s/%s: ajustes do portal local aplicados %s", user["username"], uuid, applied)
-    st.close_outage(did)
+    was_out = st.close_outage(did)
+    new_life = not isinstance(hello.get("bs"), int) or hello["bs"] != d.get("boot_seq")
     check_blackbox(st, did, hello)
+    f_net: dict[str, Any] = {}
+    for key, col in (("vcc", "vcc"), ("vmin", "vcc_min"), ("wd", "wifi_drops")):
+        if isinstance(hello.get(key), int):
+            f_net[col] = hello[key]
+    if f_net:
+        st.update_device(did, **f_net)
     if isinstance(hello.get("heap"), int):
         st.update_device(did, heap=hello["heap"], heap_min=hello["heap"], uptime=0,
                          maxblk=hello["maxblk"] if isinstance(hello.get("maxblk"), int) else None)
     otafree = hello.get("otafree")
     ota_txt = f" ota {int(otafree) // 1024} KB livres" if isinstance(otafree, int) else ""
-    st.event(did, "online", "esp", f"ip {ip} fw {hello.get('fw', '?')} heap {hello.get('heap', '?')}{ota_txt} boot={hello.get('boot', '')}")
+    away = f"após {fmt_dur(was_out)} fora · " if was_out and was_out >= 2 else ""
+    if new_life:
+        how = f"ligou ({str(hello.get('boot', ''))[:60]})"
+    else:
+        how = "reconectou sem reiniciar"
+    vtxt = f" · fonte {hello['vcc'] / 1000:.2f} V".replace(".", ",") if isinstance(hello.get("vcc"), int) and hello["vcc"] else ""
+    st.event(did, "online", "esp", f"{away}{how} · fw {hello.get('fw', '?')} · sinal {hello.get('rssi', '?')} dBm"
+             f"{vtxt} · heap {hello.get('heap', '?')}{ota_txt} · ip {ip}")
     if d["ota_ver"] and d["ota_ver"] == hello.get("fw") and d["fw"] != hello.get("fw"):
         st.event(did, "ota_ok", "esp", f"{d['fw']} -> {hello.get('fw')}" + (" (comprimida)" if d["ota_gz"] else ""))
     elif d["ota_gz"] and d["ota_ver"] and d["ota_ver"] != hello.get("fw") and d["ota_at"] \
@@ -1633,6 +1789,10 @@ async def notify(app: web.Application, d: dict | None, key: str, text: str) -> N
 
 def fmt_dur(sec: float) -> str:
     sec = int(sec)
+    if sec < 60:
+        return f"{sec} s"
+    if sec < 600:
+        return f"{sec // 60} min {sec % 60} s"
     if sec < 3600:
         return f"{sec // 60} min"
     if sec < 86400:
@@ -1688,7 +1848,21 @@ async def alert_tick(app: web.Application) -> None:
         st.update_device(d["id"], mem_alerted=1)
         await notify(app, d, "memory", f"🟠 <b>{html_esc(d['name'])}</b> com memória baixa ({d['heap_min']} bytes). "
                      "Se reiniciar sozinho, avise o suporte.")
-    # 4) eventos: abertura recusada, falha de atualização, reinício inesperado
+    # 4) rede: sinal fraco por 30 min seguidos, Wi-Fi caindo várias vezes na mesma hora
+    for d in st.q("SELECT * FROM devices WHERE weak_since IS NOT NULL AND weak_since<?", (now - 1800,)):
+        if d["id"] in hub.conns and not st.one(
+                "SELECT 1 FROM events WHERE device_id=? AND kind='sinal_fraco' AND ts>?", (d["id"], now - 12 * 3600)):
+            st.event(d["id"], "sinal_fraco", "servidor",
+                     f"sinal médio {d['rssi_avg']:.0f} dBm há {fmt_dur(now - d['weak_since'])} (bom: acima de -70). "
+                     "Aproxime o roteador, use um repetidor ou mude a trava de posição")
+    for r in st.q("SELECT device_id, COUNT(*) n FROM events WHERE kind='wifi_caiu' AND ts>? GROUP BY device_id HAVING n>=4",
+                  (now - 3600,)):
+        if not st.one("SELECT 1 FROM events WHERE device_id=? AND kind='wifi_instavel' AND ts>?",
+                      (r["device_id"], now - 6 * 3600)):
+            st.event(r["device_id"], "wifi_instavel", "servidor",
+                     f"o Wi-Fi caiu {r['n']} vezes na última hora. Com a tolerância de queda curta, a porta pode "
+                     "liberar a cada queda: confira o sinal e considere aumentar o tempo sem servidor")
+    # 5) eventos: abertura recusada, falha de atualização, reinício inesperado
     last = int(st.get_meta("alert_last_event", "0") or 0)
     if last == 0:
         r = st.one("SELECT MAX(id) AS m FROM events")
@@ -1705,6 +1879,12 @@ async def alert_tick(app: web.Application) -> None:
                          f"Origem: {html_esc(e['source'])}.")
         elif e["kind"] == "ota_falha":
             await notify(app, d, "ota_fail", f"⚠️ Atualização falhou em <b>{html_esc(d['name'])}</b>: {html_esc(det)}")
+        elif e["kind"] == "tensao":
+            await notify(app, d, "power", f"🔋 <b>{html_esc(d['name'])}</b>: {html_esc(det[:220])}")
+        elif e["kind"] in ("sinal_fraco", "wifi_instavel"):
+            await notify(app, d, "network", f"📶 <b>{html_esc(d['name'])}</b>: {html_esc(det[:220])}")
+        elif e["kind"] == "ota_pausada":
+            await notify(app, d, "ota_fail", f"⏸ {html_esc(det[:220])}")
         elif e["kind"] == "loop":
             await notify(app, d, "reboot", f"🔁 <b>{html_esc(d['name'])}</b> {html_esc(det[:200])}")
         elif e["kind"] == "pico":
@@ -1996,7 +2176,7 @@ async def on_cleanup(app: web.Application) -> None:
 def build_app(store: Store, fwdir: str) -> web.Application:
     os.makedirs(fwdir, exist_ok=True)
     app = web.Application(middlewares=[errors_mw], client_max_size=MAX_FW_BYTES + 65536)
-    app[STORE], app[HUB], app[FAILS], app[FWDIR], app[FLASH] = store, Hub(), {}, fwdir, {}
+    app[STORE], app[HUB], app[FAILS], app[FWDIR], app[FLASH] = store, Hub(store), {}, fwdir, {}
     app[SYS_DEDUP] = {}
     app.on_startup.append(on_startup)
     app.on_shutdown.append(on_shutdown)
@@ -2023,6 +2203,8 @@ def build_app(store: Store, fwdir: str) -> web.Application:
     r.add_post(r"/api/devices/{id:\d+}/wifi", h_device_wifi)
     r.add_get(r"/api/devices/{id:\d+}/scan", h_device_scan)
     r.add_post(r"/api/devices/{id:\d+}/factory", h_device_factory)
+    r.add_post(r"/api/devices/{id:\d+}/console", h_device_console)
+    r.add_get(r"/api/devices/{id:\d+}/console", h_device_console)
     r.add_post("/api/devices/bulk", h_bulk)
     r.add_get(r"/api/devices/{id:\d+}/events", h_events)
     r.add_get("/api/outages", h_outages)

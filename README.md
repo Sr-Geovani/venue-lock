@@ -60,6 +60,21 @@ Só o firmware: `./firmware.sh` (ou `./firmware.sh --force`).
 Também dá para publicar manualmente um `.bin` exportado do Arduino IDE em App → Conta →
 Firmware dos ESPs.
 
+## Diagnóstico a distância (firmware 2.6.8+)
+
+Em Ajustes → Manutenção de cada trava:
+
+- **Fonte**: tensão de 3,3 V medida pelo próprio ESP, a menor desde que ligou e a queda ao trancar/liberar.
+  Queda abaixo de 2,95 V ou maior que 0,3 V gera o alerta 🔋 (fonte fraca, mau contato ou falta de diodo).
+- **Sinal**: média do Wi-Fi, quedas nas últimas 24 h e tempo de resposta do último comando.
+  Sinal médio abaixo de -80 dBm por 30 min ou 4 quedas na mesma hora geram o alerta 📶.
+- **Disponibilidade**: % do tempo online nos últimos 30 dias e número de quedas.
+- **Caixa-preta**: últimos 8 reinícios (motivo, tempo ligado, até onde chegou, tensão, relé). Detecta looping 🔁 e pico ⚡.
+- **Console ao vivo**: as mensagens que sairiam no cabo USB, por 5 min, pelo painel.
+
+Atualizações vão comprimidas (gzip) e pausam sozinhas se 2 ou mais travas falharem na mesma versão
+(Conta → Firmware → Retomar para todos).
+
 ## Segurança da porta (hardware)
 
 Eletroímã energizado = trancado. Ligue no contato **NA** do relé, com **botão de saída NF** e

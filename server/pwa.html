@@ -176,6 +176,43 @@ function dayLabel(ts){const d=new Date(ts*1000),t=new Date();const y=new Date();
 function ago(ts){if(!ts)return"nunca";const s=Math.max(0,Date.now()/1000-ts);if(s<60)return"agora";if(s<3600)return Math.floor(s/60)+" min";if(s<86400)return Math.floor(s/3600)+" h";return Math.floor(s/86400)+" d"}
 const RST={0:"Falta de energia",1:"Watchdog de hardware",2:"Travou (exceção)",3:"Watchdog de software",4:"Reinício pedido",5:"Deep sleep",6:"Reset externo"};
 const STG={0:"início",1:"Wi-Fi",2:"servidor",3:"configuração",4:"emergência",5:"atualização"};
+const v2=mv=>(mv/1000).toFixed(2).replace(".",",")+" V";
+function diagLines(d){
+  const L=[],c=(t,bad)=>el("div",{class:"small",style:"margin-top:4px;color:var(--"+(bad?"bad":"mut")+")"},t);
+  if(d.vcc){const r=d.vcc_relay,low=(d.vcc_min&&d.vcc_min<2950)||(r&&(r.m<2950||r.b-r.m>300));
+    L.push(c(`🔋 Fonte ${v2(d.vcc)}`+(d.vcc_min?` · menor desde que ligou ${v2(d.vcc_min)}`:"")+(r?` · ao ${r.on?"trancar":"liberar"}: ${v2(r.b)} → ${v2(r.m)}`:"")+(low?" · ⚠ abaixo do ideal":""),low))}
+  if(d.rssi_avg!=null||d.wifi_day!=null){const a=d.rssi_avg,weak=a!=null&&a<-80;
+    L.push(c(`📶 Sinal médio ${a!=null?Math.round(a)+" dBm "+(a>=-67?"(bom)":a>=-75?"(ok)":a>=-80?"(fraco)":"(muito fraco)"):"—"}`+
+      (d.wifi_day!=null?` · Wi-Fi caiu ${d.wifi_day}× nas últimas 24 h`:"")+(d.lat_ms!=null?` · respondeu em ${(d.lat_ms/1000).toFixed(1).replace(".",",")} s`:""),weak||(d.wifi_day||0)>=4))}
+  if(d.avail!=null)L.push(c(`⏱ Disponível ${String(d.avail).replace(".",",")}% ${d.avail_days>=30?"nos últimos 30 dias":`em ${String(d.avail_days).replace(".",",")} dias`} · ${d.drops30} queda(s)`,d.avail<98));
+  return el("div",{},...L);
+}
+let CON=null;
+function openConsole(d){
+  if(CON)CON.stop(true);
+  const pre=el("pre",{style:"background:#000;color:#9fe;font:12px/1.35 ui-monospace,Menlo,monospace;padding:10px;border-radius:10px;height:46vh;overflow:auto;white-space:pre-wrap;word-break:break-word;margin:8px 0"},"Abrindo console…\n");
+  const st=el("div",{class:"small mut"},"");
+  let after=0,timer=null,until=0,alive=true;
+  const add=t=>{const atEnd=pre.scrollTop+pre.clientHeight>=pre.scrollHeight-30;pre.textContent+=t+"\n";if(atEnd)pre.scrollTop=pre.scrollHeight};
+  const poll=async()=>{if(!alive)return;try{const r=await api("GET",`/api/devices/${d.id}/console?after=${after}`);
+      for(const x of r.lines){after=x.n;add(x.l)}
+      const left=Math.max(0,Math.round((until-Date.now()/1000)));st.textContent=(r.online?"🟢 conectado":"🔴 ESP offline: as mensagens chegam quando ele voltar")+(left?` · fecha sozinho em ${Math.floor(left/60)}:${String(left%60).padStart(2,"0")}`:" · fechado");
+    }catch(e){st.textContent=e.message}timer=setTimeout(poll,1000)};
+  const start=async()=>{try{const r=await api("POST",`/api/devices/${d.id}/console`,{on:true});until=r.until}catch(e){add("✖ "+e.message)}};
+  const stop=async(silent)=>{alive=false;clearTimeout(timer);CON=null;if(until>Date.now()/1000)api("POST",`/api/devices/${d.id}/console`,{on:false}).catch(()=>{});until=0;if(!silent)box.remove()};
+  const box=el("div",{class:"card",style:"margin-top:12px"},
+    el("div",{class:"row",style:"justify-content:space-between;align-items:center"},el("b",{},"🖥 Console ao vivo · "+d.name),
+      el("button",{type:"button",onclick:()=>stop(false)},"Fechar")),
+    st,pre,
+    el("div",{class:"row wrap"},el("button",{type:"button",onclick:start},"Manter aberto +5 min"),
+      el("button",{type:"button",onclick:()=>copy(pre.textContent)},"Copiar tudo"),
+      el("button",{type:"button",onclick:()=>{pre.textContent=""}},"Limpar")),
+    el("div",{class:"small mut",style:"margin-top:6px"},"As mesmas mensagens que apareceriam no cabo USB. Teste uma liberação com o console aberto para ver o relé e a fonte."));
+  CON={stop};
+  const host=document.querySelector("#consoleHost");
+  (host||document.body).append(box);box.scrollIntoView({behavior:"smooth",block:"start"});
+  start().then(poll);
+}
 function blackBox(d){
   const h=d.boot_hist||[];
   if(!h.length)return el("div",{class:"small mut",style:"margin-top:8px"},fwAtLeast(d,2,6,6)?"Caixa-preta: ainda sem registro.":"Caixa-preta de reinícios: disponível a partir do firmware 2.6.6.");
@@ -187,6 +224,7 @@ function blackBox(d){
     parts.push(r.up==null?"sem registro antes (energia caiu ou 1ª vez)":`estava ligado havia ${dur(r.up)}`);
     if(r.stage!=null)parts.push("tinha chegado até: "+(STG[r.stage]||r.stage));
     if(r.drel!=null&&r.drel<=5&&r.reason!==4)parts.push(`⚡ ${r.drel} s depois de o relé mudar`);
+    if(r.vcc)parts.push(`fonte ${v2(r.vcc)}`+(r.vcc<2950?" ⚠":""));
     return el("li",{style:"margin:3px 0;color:"+(bad||(r.drel!=null&&r.drel<=5&&r.reason!==4)?"var(--bad)":"var(--mut)")},(i===0?"Mais recente: ":"")+parts.join(" · "));
   });
   return el("details",{style:"margin-top:10px"+(q>=3?";border-left:3px solid var(--bad);padding-left:8px":"")},
@@ -216,7 +254,9 @@ const EV={
   ota_enviado:["Atualização enviada","⇣","info"],ota_ok:["Firmware atualizado","✓","ok"],ota_falha:["Falha na atualização","!","bad"],bloqueado:["Bloqueada (aberturas recusadas)","🚫","bad"],desbloqueado:["Desbloqueada","✓","ok"],recusado_blq:["Abertura recusada: bloqueada","🚫","bad"],
   reboot:["Reinício solicitado","↻","mut"],portal:["Portal de configuração aberto","⚙","warn"],portal_login:["Login no portal do dispositivo","🔑","mut"],
   portal_bloq:["Portal bloqueado (senha errada)","!","bad"],pin_bloq:["Acesso local bloqueado (PIN errado)","!","bad"],wifi_config:["Wi-Fi alterado","📶","info"],created:["Cadastrado","＋","info"],
-  wifi_ok:["Wi-Fi trocado pelo painel","📶","ok"],wifi_falha:["Falha ao trocar Wi-Fi (voltou para a rede anterior)","📶","bad"],factory:["Reset de fábrica","⟲","bad"],pico:["Reiniciou logo após acionar (possível pico do ímã)","⚡","bad"],loop:["Reiniciando em looping","🔁","bad"]};
+  wifi_ok:["Wi-Fi trocado pelo painel","📶","ok"],wifi_falha:["Falha ao trocar Wi-Fi (voltou para a rede anterior)","📶","bad"],factory:["Reset de fábrica","⟲","bad"],pico:["Reiniciou logo após acionar (possível pico do ímã)","⚡","bad"],loop:["Reiniciando em looping","🔁","bad"],
+  wifi_caiu:["Wi-Fi caiu e voltou","📶","warn"],sinal_fraco:["Sinal de Wi-Fi fraco","📶","bad"],wifi_instavel:["Wi-Fi instável","📶","bad"],
+  tensao:["Fonte com tensão baixa","🔋","bad"],ota_pausada:["Atualização pausada","⏸","bad"]};
 function evInfo(e){const b=EV[e.kind]||[e.kind,"•","mut"];let tone=b[2],detail=e.detail||"";
   if(/^recusado|sem confirmação|falha/i.test(detail)){tone="bad"}
   if(detail==="ok")detail="";
@@ -333,11 +373,12 @@ async function fwPublish(v,stage,label){if(!confirm(label))return;
 function fwCard(){const info=el("div",{},el("span",{class:"spin"})),inp=el("input",{type:"file",accept:".bin",style:"margin-top:10px"});
   api("GET","/api/firmware").then(r=>{const cur=r.firmware.find(x=>x.published);
     info.replaceChildren(...(r.firmware.length?r.firmware.slice(0,6).map(f=>el("div",{class:"ev"},
-      el("div",{class:"ic "+(f.published?(f.stage==="teste"?"warn":"ok"):"mut")},f.published?(f.stage==="teste"?"β":"✓"):"·"),
-      el("div",{class:"grow",style:"min-width:0"},el("div",{class:"t"},"v"+f.version+(f.published?(f.stage==="teste"?" · em teste":" · publicada para todos"):"")+(f.published&&f.rollback?" · volta de versão":"")),
-        el("div",{class:"d"},`${Math.round(f.size/1024)} KB · ${new Date(f.created_at*1000).toLocaleString("pt-BR")}`),
+      el("div",{class:"ic "+(f.published?(f.stage==="pausado"?"bad":f.stage==="teste"?"warn":"ok"):"mut")},f.published?(f.stage==="pausado"?"⏸":f.stage==="teste"?"β":"✓"):"·"),
+      el("div",{class:"grow",style:"min-width:0"},el("div",{class:"t"},"v"+f.version+(f.published?(f.stage==="pausado"?" · PAUSADA (falhas ao instalar)":f.stage==="teste"?" · em teste":" · publicada para todos"):"")+(f.published&&f.rollback?" · volta de versão":"")),
+        el("div",{class:"d"},`${Math.round(f.size/1024)} KB${f.gz_size?` (vai comprimida: ${Math.round(f.gz_size/1024)} KB)`:""} · ${new Date(f.created_at*1000).toLocaleString("pt-BR")}`),
         el("div",{class:"row wrap",style:"margin-top:6px"},
           f.published&&f.stage==="teste"?el("button",{class:"acc",onclick:()=>fwPublish(f.version,"todos",`Liberar v${f.version} para TODOS os dispositivos?`)},"Liberar para todos"):null,
+          f.published&&f.stage==="pausado"?el("button",{class:"acc",onclick:()=>fwPublish(f.version,"todos",`Retomar v${f.version} para todos? Ela foi pausada porque dispositivos falharam ao instalar: confira os registros antes.`)},"Retomar para todos"):null,
           !f.published?el("button",{onclick:()=>fwPublish(f.version,"todos",`Publicar v${f.version} para TODOS?${cur&&f.version!==cur.version?" Os dispositivos voltam/vão para esta versão.":""}`)},cur&&vt(f.version)>vt(cur.version)?"Publicar esta versão":"Voltar para esta versão"):null)))):
       [el("div",{class:"small mut"},"Nenhum firmware publicado")]))}).catch(e=>info.textContent=e.message);
   const b=el("button",{class:"acc full",style:"margin-top:10px",onclick:async()=>{const f=inp.files[0];if(!f)return toast("Escolha o arquivo .bin");if(!confirm(`Publicar ${f.name}? Os ESPs com atualização automática vão instalar.`))return;b.disabled=true;
@@ -387,11 +428,11 @@ function alertsView(){const box=el("div",{},loading());
       el("div",{class:"card"},el("b",{},"2. O que avisar"),
         el("label",{class:"check"},el("input",{type:"checkbox",name:"off_on",checked:true,disabled:true}),el("span",{},"Porta offline há mais de ",el("input",{name:"offline_min",type:"number",min:1,max:1440,value:c.offline_min,style:"width:80px;display:inline;padding:6px"})," min (e quando voltar)")),
         el("label",{class:"check"},el("input",{type:"checkbox",name:"unl_on",checked:true,disabled:true}),el("span",{},"Destrancada há mais de ",el("input",{name:"unlocked_min",type:"number",min:1,max:1440,value:c.unlocked_min,style:"width:80px;display:inline;padding:6px"})," min")),
-        ...[["refused","Abertura recusada (porta bloqueada)"],["ota_fail","Falha na atualização de firmware"],["memory","Memória baixa no ESP"],["reboot","ESP reiniciou sozinho (travamento)"],["server","Problema no servidor (disco, backup)"]].map(([k,l])=>el("label",{class:"check"},el("input",{type:"checkbox",name:k,checked:!!c[k]}),l))),
+        ...[["refused","Abertura recusada (porta bloqueada)"],["ota_fail","Falha na atualização de firmware"],["memory","Memória baixa no ESP"],["reboot","ESP reiniciou sozinho (travamento)"],["server","Problema no servidor (disco, backup)"],["power","Fonte com tensão baixa ao acionar"],["network","Sinal de Wi-Fi fraco ou instável"]].map(([k,l])=>el("label",{class:"check"},el("input",{type:"checkbox",name:k,checked:!!c[k]}),l))),
       el("button",{class:"acc full big"},"Salvar alertas"),el("div",{class:"small",id:"alMsg",style:"margin-top:8px;text-align:center"}),
       el("button",{type:"button",class:"full",style:"margin-top:8px",onclick:async()=>{try{await api("POST","/api/alerts/test");toast("Mensagem de teste enviada")}catch(e){toast(e.message)}}},"Enviar mensagem de teste"));
     f.onsubmit=async e=>{e.preventDefault();const F=new FormData(f);const m=$("#alMsg");
-      const b={telegram_chat:F.get("chat"),cfg:{offline_min:+F.get("offline_min"),unlocked_min:+F.get("unlocked_min"),refused:F.get("refused")==="on",ota_fail:F.get("ota_fail")==="on",memory:F.get("memory")==="on",reboot:F.get("reboot")==="on",server:F.get("server")==="on"}};
+      const b={telegram_chat:F.get("chat"),cfg:{offline_min:+F.get("offline_min"),unlocked_min:+F.get("unlocked_min"),refused:F.get("refused")==="on",ota_fail:F.get("ota_fail")==="on",memory:F.get("memory")==="on",reboot:F.get("reboot")==="on",server:F.get("server")==="on",power:F.get("power")==="on",network:F.get("network")==="on"}};
       if(F.get("tok"))b.telegram_token=F.get("tok");
       try{await api("PUT","/api/alerts",b);m.style.color="var(--ok)";m.textContent="✓ Salvo. Toque em 'Enviar mensagem de teste' para conferir."}catch(err){m.style.color="var(--bad)";m.textContent="✗ "+err.message}};
     box.replaceChildren(f)}).catch(e=>box.replaceChildren(el("div",{class:"card empty"},e.message)));return box}
@@ -557,11 +598,14 @@ function settingsView(d){
       el("button",{type:"button",disabled:!d.online,onclick:e=>cmd(d,"reboot",e.currentTarget)},"Reiniciar"),
       el("button",{type:"button",disabled:!d.online,onclick:async()=>{try{await api("POST",`/api/devices/${d.id}/ota`);toast("Atualização enviada")}catch(e){toast(e.message)}}},"Atualizar fw"),
       el("button",{type:"button",onclick:()=>window.open(ipUrl(d)||localUrl(d),"_blank")},"Acesso local"),
-      el("button",{type:"button",disabled:!d.online,onclick:e=>cmd(d,"portal",e.currentTarget)},"Abrir configuração")),
+      el("button",{type:"button",disabled:!d.online,onclick:e=>cmd(d,"portal",e.currentTarget)},"Abrir configuração"),
+      el("button",{type:"button",style:"grid-column:1/-1",disabled:!d.online||!fwAtLeast(d,2,6,8),onclick:()=>openConsole(d)},fwAtLeast(d,2,6,8)?"🖥 Console ao vivo":"🖥 Console ao vivo (firmware 2.6.8+)")),
+    diagLines(d),
     el("div",{class:"small mut",style:"margin-top:10px"},`Firmware ${d.fw||"?"} · IP ${d.ip||"—"} · sinal ${d.rssi?d.rssi+" dBm":"—"}`),
     d.heap?el("div",{class:"small",style:"margin-top:4px;color:"+((d.heap_min||d.heap)<6000?"var(--bad)":(d.heap_min||d.heap)<8000?"var(--warn)":"var(--mut)")},
       `Memória livre ${(d.heap/1024).toFixed(1)} KB · menor desde que ligou ${((d.heap_min||d.heap)/1024).toFixed(1)} KB`+(d.maxblk?` · maior bloco ${(d.maxblk/1024).toFixed(1)} KB`:"")+(d.uptime?` · ligado há ${dur(d.uptime)}`:"")):null,
     blackBox(d),
+    el("div",{id:"consoleHost"}),
     el("button",{type:"button",class:"bad full",style:"margin-top:18px",disabled:!d.online,onclick:()=>factoryReset(d)},"Reset de fábrica (apaga Wi-Fi e ajustes do ESP)"),
     el("button",{type:"button",class:"bad full",style:"margin-top:8px",onclick:async()=>{if(!confirm(`Remover "${d.name}" do painel? Ele volta a aparecer se reconectar.`))return;try{await api("DELETE","/api/devices/"+d.id);closeSheet()}catch(e){toast(e.message)}}},"Remover dispositivo"));
   f.addEventListener("invalid",e=>{const m=$("#saveMsg");if(m){m.style.color="var(--bad)";m.textContent="Confira o campo "+({name:"Nome",release_s:"Tempo de liberação (1 a 60 s)",grace_s:"Tempo sem servidor (mínimo 10 s)",pin:"PIN (8 a 16 letras/números)"}[e.target.name]||e.target.name)}},true);

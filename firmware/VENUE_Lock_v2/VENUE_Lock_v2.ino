@@ -31,7 +31,7 @@ extern "C" {
 #include <user_interface.h>
 }
 
-#define FW_VERSION      "2.6.7"     // mude a cada nova versão antes de exportar o .bin
+#define FW_VERSION      "2.6.8"     // mude a cada nova versão antes de exportar o .bin
 
 // ============================ CONFIGURAÇÃO FIXA ==============================
 // Gravada no firmware: o instalador NÃO vê nem altera. No portal do ESP só
@@ -67,11 +67,16 @@ static const uint32_t PING_MS            = 60000;
 static const uint32_t BTN_LONG_MS        = 4000;
 static const uint32_t BTN_DEBOUNCE_MS    = 40;
 
+// Console remoto: com o console aberto pelo painel, as mesmas mensagens do cabo USB vão para o
+// servidor. Fechado, não formata nada (custo zero); o buffer só existe enquanto está aberto.
+char* conBuf = nullptr;
+void consoleLogf(PGM_P fmt, ...) __attribute__((format(printf, 1, 2)));  // o compilador confere cada mensagem
 #if SERIAL_DEBUG
   // PSTR: o texto das mensagens fica na flash, não ocupa RAM
-  #define LOGF(fmt, ...) do { Serial.printf_P(PSTR(fmt), ##__VA_ARGS__); Serial.println(); } while (0)
+  #define LOGF(fmt, ...) do { Serial.printf_P(PSTR(fmt), ##__VA_ARGS__); Serial.println(); \
+                              if (conBuf) consoleLogf(PSTR(fmt), ##__VA_ARGS__); } while (0)
 #else
-  #define LOGF(...) do {} while (0)
+  #define LOGF(fmt, ...) do { if (conBuf) consoleLogf(PSTR(fmt), ##__VA_ARGS__); } while (0)
 #endif
 
 // Marca lida pelo servidor no upload: identifica o firmware VENUE e a versão.
@@ -375,17 +380,19 @@ void sendState();
 // então mesmo um ESP que reinicia em looping sem conectar mostra o que aconteceu ao voltar.
 // Os primeiros 128 bytes da RTC do usuário são do eboot (OTA): usamos a partir do bloco 32.
 enum : uint8_t { ST_BOOT = 0, ST_WIFI = 1, ST_SRV = 2, ST_PORTAL = 3, ST_EMERG = 4, ST_OTA = 5 };
-struct BootRec { uint8_t reason, exc, stage, dRel; uint32_t epc, upS; };
+struct BootRec { uint8_t reason, exc, stage, dRel; uint32_t epc, upS; uint16_t vcc, pad; };
 struct RtcBox {
   uint32_t magic, crc;
   uint32_t seq;            // reinícios desde a última falta de energia
   uint8_t head, n, quick, relay;  // quick: reinícios seguidos com menos de 60 s ligado
   uint32_t upS, relUpS;    // vida atual: segundos ligado e quando o relé mudou pela última vez
-  uint8_t stage, pad[3];
+  uint8_t stage, pad;
+  uint16_t vcc;            // menor tensão (mV) medida perto do fim da vida atual
   BootRec r[8];
 };
+static_assert(sizeof(RtcBox) <= 384, "caixa-preta maior que a RTC livre");
 RtcBox rtc;
-const uint32_t RTC_MAGIC = 0x564C4231;  // "VLB1"
+const uint32_t RTC_MAGIC = 0x564C4232;  // "VLB2" (VLB1 sem tensão: recomeça vazia)
 const uint32_t RTC_OFF = 32;
 uint32_t rtcSavedAt = 0;
 
@@ -406,6 +413,7 @@ void rtcBoot() {
     b.upS = rtc.upS; b.stage = rtc.stage;
     uint32_t d = rtc.upS >= rtc.relUpS ? rtc.upS - rtc.relUpS : 255;
     b.dRel = rtc.relUpS ? (d > 254 ? 254 : d) : 255;
+    b.vcc = rtc.vcc;
     bool asked = ri->reason == REASON_SOFT_RESTART || ri->reason == REASON_DEEP_SLEEP_AWAKE;
     rtc.quick = (!asked && rtc.upS < 60) ? rtc.quick + 1 : 0;
   } else {
@@ -414,8 +422,57 @@ void rtcBoot() {
   }
   rtc.r[(rtc.head + rtc.n) % 8] = b;
   if (rtc.n < 8) rtc.n++; else rtc.head = (rtc.head + 1) % 8;
-  rtc.seq++; rtc.relUpS = 0; rtc.stage = ST_BOOT;
+  rtc.seq++; rtc.relUpS = 0; rtc.stage = ST_BOOT; rtc.vcc = 0;
   rtcSave();
+}
+
+// ------------------------------------------------------------------ tensão da fonte
+// ADC_MODE vira uma função: fica aqui (depois dos tipos) para o Arduino não gerar os protótipos cedo demais
+ADC_MODE(ADC_VCC);  // o ADC mede a própria alimentação (3,3 V): diagnóstico de fonte e pico do ímã
+// Mede a cada 1 s e, depois de cada mudança do relé, a cada 10 ms por 1,2 s (amostrar mais
+// rápido que isso atrapalha o Wi-Fi). Pega a queda sustentada que o ímã causa na fonte;
+// picos de microssegundos passam entre as amostras e aparecem pela caixa-preta.
+uint16_t vccNow = 0, vccMinBoot = 0xFFFF, vccBase = 0, vccWinMin = 0xFFFF;
+uint32_t vccWinUntil = 0, vccAt = 0;
+bool vccWinOn = false, vccReport = false;
+void vccWindow(bool on) { vccBase = vccNow ? vccNow : ESP.getVcc(); vccWinMin = vccBase; vccWinOn = on; vccWinUntil = millis() + 1200; if (!vccWinUntil) vccWinUntil = 1; }
+void vccTick(uint32_t now) {
+  if (vccWinUntil) {
+    if (now - vccAt < 10) return;
+    vccAt = now;
+    uint16_t v = ESP.getVcc();
+    if (v < vccWinMin) {
+      vccWinMin = v;
+      if (!rtc.vcc || v + 50 < rtc.vcc) { rtc.vcc = v; rtcSave(); }  // registra antes de um possível reinício
+    }
+    if (v < vccMinBoot) vccMinBoot = v;
+    if ((int32_t)(now - vccWinUntil) >= 0) { vccWinUntil = 0; vccReport = true; }
+    return;
+  }
+  if (now - vccAt < 1000) return;
+  vccAt = now;
+  vccNow = ESP.getVcc();
+  if (vccNow < vccMinBoot) vccMinBoot = vccNow;
+  rtc.vcc = vccNow;
+}
+
+// ------------------------------------------------------------------ quedas de Wi-Fi
+WiFiEventHandler wifiDiscH, wifiIpH;
+bool staUp = false;
+uint16_t wifiDrops = 0;
+uint8_t wifiLostReason = 0;
+int8_t wifiLostRssi = 0;
+uint32_t wifiLostAt = 0, wifiBackS = 0;
+void wifiWatchBegin() {
+  wifiDiscH = WiFi.onStationModeDisconnected([](const WiFiEventStationModeDisconnected& e) {
+    // troca de rede pedida (portal, teste de Wi-Fi) não conta como queda
+    if (staUp && !portalMode && rwState == RW_IDLE) { wifiDrops++; wifiLostAt = millis(); if (!wifiLostAt) wifiLostAt = 1; wifiLostReason = e.reason; }
+    staUp = false;
+  });
+  wifiIpH = WiFi.onStationModeGotIP([](const WiFiEventStationModeGotIP&) {
+    if (wifiLostAt) { wifiBackS = (millis() - wifiLostAt + 500) / 1000; if (!wifiBackS) wifiBackS = 1; wifiLostAt = 0; }
+    staUp = true;
+  });
 }
 
 void applyRelay() {
@@ -424,6 +481,7 @@ void applyRelay() {
   relayOn = on;
   digitalWrite(RELAY_GPIO, (on == (bool)cfg.activeHigh) ? HIGH : LOW);
   rtc.relay = on; rtc.relUpS = millis() / 1000; if (!rtc.relUpS) rtc.relUpS = 1; rtcSave();
+  vccWindow(on);
   LOGF("[rele] %s (armed=%d pulso=%d queda=%d portal=%d)", on ? "TRANCADO" : "LIVRE",
        cfg.armed, pulseActive, offlineFree, portalMode);
   sendState();
@@ -433,6 +491,46 @@ void applyRelay() {
 void sendJson(JsonDocument& d) {
   if (!wsAuthed) return;
   String out; serializeJson(d, out); ws.sendTXT(out);
+}
+
+static const uint16_t CON_CAP = 1024;
+uint16_t conLen = 0, conDrop = 0;
+uint32_t conUntil = 0, conSentAt = 0;
+void consoleLogf(PGM_P fmt, ...) {
+  if (!conBuf) return;
+  char line[150];
+  va_list ap; va_start(ap, fmt); vsnprintf_P(line, sizeof(line), fmt, ap); va_end(ap);
+  char* l = line; while (*l == '\n') l++;  // algumas mensagens começam com quebra de linha
+  int n = snprintf(nullptr, 0, "%lu.%lu %s\n", millis() / 1000, (millis() / 100) % 10, l);
+  if (n <= 0 || conLen + n >= CON_CAP) { conDrop++; return; }
+  conLen += snprintf(conBuf + conLen, CON_CAP - conLen, "%lu.%lu %s\n", millis() / 1000, (millis() / 100) % 10, l);
+}
+String consoleStart(uint32_t ms) {
+  if (!ms) { conUntil = 1; return ""; }  // fecha na próxima volta do loop (depois de enviar o que tem)
+  if (ms > 600000UL) return "duracao_invalida";
+  if (!conBuf) {
+    if (ESP.getFreeHeap() < 9000) return "memoria";
+    conBuf = (char*)malloc(CON_CAP);
+    if (!conBuf) return "memoria";
+    conLen = 0; conDrop = 0;
+  }
+  conUntil = millis() + ms; if (!conUntil) conUntil = 1;
+  LOGF("[console] aberto: fw %s | ligado há %lus | heap %u (menor %u, bloco %u) | sinal %d dBm | "
+       "Wi-Fi caiu %u vez(es) | fonte %u mV (menor %u) | relé %s", FW_VERSION, millis() / 1000,
+       ESP.getFreeHeap(), heapMin, ESP.getMaxFreeBlockSize(), WiFi.RSSI(), wifiDrops, vccNow, vccMinBoot,
+       relayOn ? "TRANCADO" : "LIVRE");
+  return "";
+}
+void consoleTick(uint32_t now) {
+  if (!conBuf) return;
+  bool closing = (int32_t)(now - conUntil) >= 0;
+  if (wsAuthed && (conLen || conDrop) && (closing || now - conSentAt >= 700)) {
+    conSentAt = now;
+    JsonDocument d; d["t"] = "log"; d["l"] = (const char*)conBuf; if (conDrop) d["drop"] = conDrop;
+    sendJson(d);
+    conLen = 0; conDrop = 0; conBuf[0] = 0;
+  }
+  if (closing && (!conLen || !wsAuthed)) { free(conBuf); conBuf = nullptr; conLen = 0; }
 }
 
 void sendEventNow(const Ev& e) {
@@ -598,6 +696,7 @@ void handleSigned(const char* p, const char* s) {
     JsonDocument r;
     String err;
     if (a == "status") err = "acao_invalida";
+    else if (a == "console") err = consoleStart(d["ms"] | 0);
     else if (portalMode) err = "portal_ativo";
     else if (a == "set") err = applySet(d);
     else if (a == "wifi") err = startRemoteWifi(d["s"] | "", d["p"] | "", (d["nt"] | 0) != 0);
@@ -642,9 +741,10 @@ void wsEvent(WStype_t type, uint8_t* payload, size_t len) {
         for (uint8_t i = 0; i < rtc.n; i++) {
           const BootRec& b = rtc.r[(rtc.head + i) % 8];
           JsonArray a = bh.add<JsonArray>();
-          a.add(b.reason); a.add(b.exc); a.add(b.epc); a.add((int32_t)b.upS); a.add(b.stage); a.add(b.dRel);
+          a.add(b.reason); a.add(b.exc); a.add(b.epc); a.add((int32_t)b.upS); a.add(b.stage); a.add(b.dRel); a.add(b.vcc);
         }
         h["heap"] = ESP.getFreeHeap(); h["maxblk"] = ESP.getMaxFreeBlockSize();
+        h["vcc"] = vccNow; h["vmin"] = vccMinBoot == 0xFFFF ? 0 : vccMinBoot; h["wd"] = wifiDrops;
         h["otafree"] = ESP.getFreeSketchSpace();  // espaço para a próxima atualização
         h["ah"] = cfg.activeHigh; h["ap"] = cfg.ap; h["ssid"] = cfg.ssid;  // o painel mostra e altera
         if (cfg.lcfgDirty) {
@@ -1418,6 +1518,7 @@ void setup() {
   logEvent("boot", "esp", ESP.getResetReason().c_str());
 
   WiFi.persistent(false);
+  wifiWatchBegin();
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
   // Brasil: canais 1 a 13 (o padrão do SDK pode limitar a 1-11 e esconder redes nos canais 12/13)
   wifi_country_t country = {"BR", 1, 13, WIFI_COUNTRY_POLICY_MANUAL};
@@ -1446,6 +1547,20 @@ void loop() {
     uint32_t h = ESP.getFreeHeap();
     if (h < heapMin) heapMin = h;
   }
+  vccTick(now);
+  if (vccReport && !vccWinUntil) {  // resultado da medição feita durante a mudança do relé
+    vccReport = false;
+    LOGF("[fonte] relé %s: %u mV antes, mínimo %u mV", vccWinOn ? "ligou" : "desligou", vccBase, vccWinMin);
+    if (wsAuthed) { JsonDocument v; v["t"] = "vcc"; v["b"] = vccBase; v["m"] = vccWinMin; v["on"] = vccWinOn; sendJson(v); }
+  }
+  if (wifiBackS) {  // Wi-Fi voltou depois de cair: registra quanto tempo ficou fora e o motivo
+    char d[40]; snprintf(d, sizeof(d), "%lus r%u %ddBm", (unsigned long)wifiBackS, wifiLostReason, (int)wifiLostRssi);
+    LOGF("[wifi] voltou após %lus (motivo %u)", (unsigned long)wifiBackS, wifiLostReason);
+    wifiBackS = 0;
+    logEvent("wifi_caiu", "esp", d);
+  }
+  if (staUp) { static uint32_t rssiAt = 0; if (now - rssiAt >= 2000) { rssiAt = now; wifiLostRssi = WiFi.RSSI(); } }
+  consoleTick(now);
   web.handleClient();
   buttonTick();
 
@@ -1502,6 +1617,7 @@ void loop() {
     lastPingMs = now;
     JsonDocument d; d["t"] = "ping"; d["rssi"] = WiFi.RSSI(); d["heap"] = ESP.getFreeHeap();
     d["heapmin"] = heapMin; d["maxblk"] = ESP.getMaxFreeBlockSize(); d["up"] = millis() / 1000;
+    d["vcc"] = vccNow; d["vmin"] = vccMinBoot == 0xFFFF ? 0 : vccMinBoot; d["wd"] = wifiDrops;
     sendJson(d);
   }
 }
