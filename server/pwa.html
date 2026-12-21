@@ -18,12 +18,12 @@
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
-button,input,select{font:inherit;color:inherit}
+button,input,select,textarea{font:inherit;color:inherit}
 button{cursor:pointer;border:0;border-radius:12px;padding:11px 14px;background:var(--s3);font-weight:600;transition:filter .15s,transform .05s}
 button:active{transform:scale(.98)}button:disabled{opacity:.35;cursor:default}
 button.acc{background:var(--acc-bg);color:var(--acc)}button.bad{background:var(--bad-bg);color:var(--bad)}
 button.ghost{background:transparent;color:var(--mut)}button.full{width:100%}button.big{padding:15px;font-size:17px}
-input,select{width:100%;background:var(--s2);border:1px solid var(--bd);border-radius:12px;padding:11px 12px;outline:none}
+input,select,textarea{width:100%;background:var(--s2);border:1px solid var(--bd);border-radius:12px;padding:11px 12px;outline:none}
 input:focus,select:focus{border-color:var(--acc)}
 label.f{display:block;margin:12px 0 5px;color:var(--mut);font-size:13px}
 .check{display:flex;gap:10px;align-items:flex-start;margin-top:12px;color:var(--fg);font-size:14px}.check input{width:auto;margin-top:3px;accent-color:var(--acc)}
@@ -186,7 +186,7 @@ function range(p){const s=new Date();s.setHours(0,0,0,0);const day=s.getTime()/1
 function qs(o){return Object.entries(o).filter(([,v])=>v!==undefined&&v!==null&&v!=="").map(([k,v])=>k+"="+encodeURIComponent(v)).join("&")}
 
 /* tradução dos eventos */
-const SRC={"sistema":"Sistema","servidor":"Servidor","painel":"Painel","esp":"Dispositivo","esp:botao":"Botão físico","esp:local":"Acesso local (Wi-Fi)","esp:ap":"Wi-Fi de emergência","esp:esp":"Dispositivo","esp:portal":"Portal do dispositivo","esp:auto":"Automático"};
+const SRC={"sistema":"Sistema","servidor":"Servidor","painel":"Painel","esp":"Dispositivo","esp:botao":"Botão físico","esp:local":"Acesso local (Wi-Fi)","esp:ap":"Wi-Fi de emergência","esp:esp":"Dispositivo","esp:portal":"Portal do dispositivo","esp:auto":"Automático","esp:painel":"Painel"};
 function srcName(s){if(!s)return"";if(s.startsWith("app:"))return"App · "+s.slice(4);return SRC[s]||s}
 const EV={
   release:["Porta liberada","🔓","ok"],relock:["Trancou de novo","🔒","info"],lock:["Trancado","🔒","info"],unlock:["Destrancado (fica aberto)","🔓","warn"],
@@ -196,7 +196,8 @@ const EV={
   config:["Ajustes alterados","⚙","mut"],config_local:["Ajustes feitos no dispositivo","⚙","mut"],token_api:["Token de integração trocado","🔑","warn"],
   ota_enviado:["Atualização enviada","⇣","info"],ota_ok:["Firmware atualizado","✓","ok"],ota_falha:["Falha na atualização","!","bad"],bloqueado:["Bloqueada (aberturas recusadas)","🚫","bad"],desbloqueado:["Desbloqueada","✓","ok"],recusado_blq:["Abertura recusada: bloqueada","🚫","bad"],
   reboot:["Reinício solicitado","↻","mut"],portal:["Portal de configuração aberto","⚙","warn"],portal_login:["Login no portal do dispositivo","🔑","mut"],
-  portal_bloq:["Portal bloqueado (senha errada)","!","bad"],pin_bloq:["Acesso local bloqueado (PIN errado)","!","bad"],wifi_config:["Wi-Fi alterado","📶","info"],created:["Cadastrado","＋","info"]};
+  portal_bloq:["Portal bloqueado (senha errada)","!","bad"],pin_bloq:["Acesso local bloqueado (PIN errado)","!","bad"],wifi_config:["Wi-Fi alterado","📶","info"],created:["Cadastrado","＋","info"],
+  wifi_ok:["Wi-Fi trocado pelo painel","📶","ok"],wifi_falha:["Falha ao trocar Wi-Fi (voltou para a rede anterior)","📶","bad"],factory:["Reset de fábrica","⟲","bad"]};
 function evInfo(e){const b=EV[e.kind]||[e.kind,"•","mut"];let tone=b[2],detail=e.detail||"";
   if(/^recusado|sem confirmação|falha/i.test(detail)){tone="bad"}
   if(detail==="ok")detail="";
@@ -220,6 +221,9 @@ async function cmd(d,a,btn){
   if(btn)btn.disabled=true;
   try{await api("POST",`/api/devices/${d.id}/cmd`,{a});toast(a==="release"?`Liberado por ${d.release_ms/1000} s`:a==="lock"?"Trancado":a==="unlock"?"Destrancado":a==="portal"?"Configuração aberta: conecte em VENUE_Lock-… em até 5 min":"Comando enviado")}
   catch(e){toast(e.message)}finally{if(btn)btn.disabled=false}}
+async function releaseFor(d,sel){const m=+sel.value;sel.value="";if(!m)return;
+  if(!confirm(`Liberar "${d.name}" por ${m<60?m+" minutos":m/60+" hora(s)"}? Ela tranca sozinha no fim. "Trancar" encerra antes.`))return;
+  sel.disabled=true;try{await api("POST",`/api/devices/${d.id}/cmd`,{a:"release",min:m});toast(`Liberada por ${m} min`)}catch(e){toast(e.message)}finally{sel.disabled=false}}
 async function setBlocked(d,on,btn){
   if(!confirm(on?`Bloquear "${d.name}"? Ela tranca e recusa abrir pelo sistema, pelo app e pelo acesso local até você desbloquear. O botão físico de dentro continua funcionando.`:`Desbloquear "${d.name}"? Volta a aceitar aberturas do sistema e do app.`))return;
   btn.disabled=true;try{const r=await api("PATCH","/api/devices/"+d.id,{blocked:on});toast((on?"Bloqueada":"Desbloqueada")+(r.delivered?"":" · aplica quando ela reconectar"))}catch(e){toast(e.message)}finally{btn.disabled=false}}
@@ -265,6 +269,8 @@ function homeCard(d){const[s,pc]=stateOf(d);
       el("span",{},d.online?"Online há ":"Visto há ",el("b",{},ago(d.online?d.online_since:d.last_seen))),
       el("span",{},"Liberação ",el("b",{},(d.release_ms/1000)+" s"))),
     el("button",{class:"acc full big",disabled:!d.online||!!d.blocked,onclick:e=>cmd(d,"release",e.currentTarget)},d.blocked?"🚫 Bloqueada":"Liberar porta ("+(d.release_ms/1000)+" s)"),
+    el("select",{style:"margin-top:8px",disabled:!d.online||!!d.blocked,onchange:e=>releaseFor(d,e.currentTarget)},
+      el("option",{value:""},"⏱ Liberar por um tempo…"),[5,15,30,60,120,240].map(m=>el("option",{value:m},m<60?`${m} minutos`:`${m/60} hora${m>60?"s":""}`))),
     el("div",{class:"lockseg"},
       el("button",{class:d.armed?"on-lock":"",disabled:!d.online||!!d.armed,onclick:e=>cmd(d,"lock",e.currentTarget)},"🔒 Trancar"),
       el("button",{class:d.armed?"":"on-unlock",disabled:!d.online||!d.armed||!!d.blocked,onclick:e=>cmd(d,"unlock",e.currentTarget)},"🔓 Destrancar")),
@@ -444,8 +450,23 @@ async function openFlasher(){
       btn,el("p",{class:"small mut"},"O firmware já vai com o secret e a senha do portal. O link vale 15 minutos."))}
   catch(e){body.replaceChildren(el("div",{class:"banner b-warn"},e.message))}}
 
+/* ---------- busca e filtro ---------- */
+let Q="",FIL="all";
+const norm=t=>String(t||"").normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase();
+function sortedDevs(){return[...DEV.values()].sort((a,b)=>(b.online-a.online)||a.name.localeCompare(b.name,"pt-BR"))}
+function filtered(list){const q=norm(Q);return list.filter(d=>(!q||norm(d.name+" "+d.uuid+" "+(d.notes||"")).includes(q))&&
+  (FIL==="all"||(FIL==="on"&&d.online)||(FIL==="off"&&!d.online)||(FIL==="blk"&&d.blocked)))}
+function listTools(list){
+  const n=k=>list.filter(d=>k==="on"?d.online:k==="off"?!d.online:d.blocked).length;
+  return el("div",{style:"margin:12px 0 4px"},
+    el("input",{id:"srch",type:"search",placeholder:"🔎 Buscar por nome, código ou observação",value:Q,autocomplete:"off",oninput:e=>{Q=e.target.value;drawList()}}),
+    chips([["all","Todas ("+list.length+")"],["on","Online ("+n("on")+")"],["off","Offline ("+n("off")+")"],["blk","Bloqueadas ("+n("blk")+")"]],FIL,k=>{FIL=k;render()}))}
+function drawList(){const box=$("#dlist");if(!box)return;const L=filtered(sortedDevs());
+  box.replaceChildren(!L.length?el("div",{class:"card empty"},"Nenhuma porta encontrada."):TAB==="home"?el("div",{class:"grid"},L.map(homeCard)):el("div",{class:"card list"},L.map(devRow)))}
+
 function render(){if(!ME)return;renderNav();
-  const list=[...DEV.values()].sort((a,b)=>a.name.localeCompare(b.name,"pt-BR"));const on=list.filter(d=>d.online).length;
+  if((TAB==="home"||TAB==="devs")&&document.activeElement&&document.activeElement.id==="srch"){drawList();return}  // não tira o foco de quem está digitando
+  const list=sortedDevs();const on=list.filter(d=>d.online).length;
   if(TAB==="home"){$("#hT").textContent="Início";$("#hS").textContent=`${on} de ${list.length} online`;
     const free=list.filter(d=>d.online&&d.free).length;
     $("#main").replaceChildren(
@@ -454,11 +475,13 @@ function render(){if(!ME)return;renderNav();
         el("button",{disabled:!on,onclick:e=>bulk("lock",e.currentTarget)},"🔒 Trancar"),
         el("button",{disabled:!on,onclick:e=>bulk("unlock",e.currentTarget)},"🔓 Destrancar"),
         list.some(d=>!d.blocked)?el("button",{class:"warnb",onclick:e=>bulk("block",e.currentTarget)},"🚫 Bloquear"):el("button",{onclick:e=>bulk("unblock",e.currentTarget)},"✓ Desbloquear")):null,
-      list.length?el("div",{class:"grid"},list.map(homeCard)):el("div",{class:"card empty"},"Nenhum dispositivo ainda. Grave um ESP e ele aparece aqui sozinho."))}
+      list.length>1?listTools(list):null,
+      list.length?el("div",{id:"dlist"}):el("div",{class:"card empty"},"Nenhum dispositivo ainda. Grave um ESP e ele aparece aqui sozinho."));drawList()}
   else if(TAB==="devs"){$("#hT").textContent="Dispositivos";$("#hS").textContent=`${on} de ${list.length} online`;
     $("#main").replaceChildren(
       el("div",{class:"row wrap",style:"margin-bottom:12px"},el("button",{class:"acc",onclick:()=>openOutages()},"Quedas"),el("button",{onclick:load},"Atualizar")),
-      list.length?el("div",{class:"card list"},list.map(devRow)):el("div",{class:"card empty"},"Nenhum dispositivo."))}
+      list.length>1?listTools(list):null,
+      list.length?el("div",{id:"dlist"}):el("div",{class:"card empty"},"Nenhum dispositivo."));drawList()}
   else if(TAB==="gest"&&MGR()){$("#hT").textContent="Gestão";$("#hS").textContent="Agenda, alertas, relatórios, usuários e saúde";$("#main").replaceChildren(gestView())}
   else{TAB="acct";$("#hT").textContent="Conta";$("#hS").textContent="Perfil e firmware";$("#main").replaceChildren(...acct())}}
 
@@ -497,6 +520,7 @@ function settingsView(d){
     el("div",{class:"section-title",style:"margin-top:4px"},"Geral"),
     el("label",{class:"f"},"Nome"),el("input",{name:"name",value:d.name,maxlength:32}),
     el("label",{class:"f"},"Tempo de liberação (segundos)"),el("input",{name:"release_s",type:"number",min:1,max:60,step:"0.5",value:d.release_ms/1000}),
+    el("label",{class:"f"},"Observações (endereço, contato, responsável · entra na busca)"),el("textarea",{name:"notes",rows:2,maxlength:300},d.notes||""),
     el("div",{class:"section-title"},"Queda de internet"),
     el("label",{class:"f"},"O que fazer"),el("select",{name:"policy"},el("option",{value:"release",selected:d.policy==="release"},"Liberar a porta"),el("option",{value:"hold",selected:d.policy==="hold"},"Manter trancado (comando local continua)")),
     el("label",{class:"f"},"Depois de quanto tempo sem servidor (segundos)"),el("input",{name:"grace_s",type:"number",min:10,max:65535,value:d.grace_s}),
@@ -507,6 +531,7 @@ function settingsView(d){
     el("label",{class:"check"},el("input",{name:"beta",type:"checkbox",checked:!!d.beta}),el("span",{},"Dispositivo de teste ",el("span",{class:"mut"},"(recebe versões novas antes dos outros)"))),
     el("button",{class:"acc full big",style:"margin-top:16px"},"Salvar ajustes"),
     el("div",{class:"small",id:"saveMsg",style:"margin-top:8px;min-height:18px;text-align:center"}),
+    hwSection(d),
     el("div",{class:"section-title"},"Manutenção"),
     el("div",{class:"actions",style:"grid-template-columns:1fr 1fr"},
       el("button",{type:"button",disabled:!d.online,onclick:e=>cmd(d,"reboot",e.currentTarget)},"Reiniciar"),
@@ -516,17 +541,83 @@ function settingsView(d){
     el("div",{class:"small mut",style:"margin-top:10px"},`Firmware ${d.fw||"?"} · IP ${d.ip||"—"} · sinal ${d.rssi?d.rssi+" dBm":"—"}`),
     d.heap?el("div",{class:"small",style:"margin-top:4px;color:"+((d.heap_min||d.heap)<6000?"var(--bad)":(d.heap_min||d.heap)<8000?"var(--warn)":"var(--mut)")},
       `Memória livre ${(d.heap/1024).toFixed(1)} KB · menor desde que ligou ${((d.heap_min||d.heap)/1024).toFixed(1)} KB`+(d.maxblk?` · maior bloco ${(d.maxblk/1024).toFixed(1)} KB`:"")+(d.uptime?` · ligado há ${dur(d.uptime)}`:"")):null,
-    el("button",{type:"button",class:"bad full",style:"margin-top:18px",onclick:async()=>{if(!confirm(`Remover "${d.name}" do painel? Ele volta a aparecer se reconectar.`))return;try{await api("DELETE","/api/devices/"+d.id);closeSheet()}catch(e){toast(e.message)}}},"Remover dispositivo"));
+    el("button",{type:"button",class:"bad full",style:"margin-top:18px",disabled:!d.online,onclick:()=>factoryReset(d)},"Reset de fábrica (apaga Wi-Fi e ajustes do ESP)"),
+    el("button",{type:"button",class:"bad full",style:"margin-top:8px",onclick:async()=>{if(!confirm(`Remover "${d.name}" do painel? Ele volta a aparecer se reconectar.`))return;try{await api("DELETE","/api/devices/"+d.id);closeSheet()}catch(e){toast(e.message)}}},"Remover dispositivo"));
   f.addEventListener("invalid",e=>{const m=$("#saveMsg");if(m){m.style.color="var(--bad)";m.textContent="Confira o campo "+({name:"Nome",release_s:"Tempo de liberação (1 a 60 s)",grace_s:"Tempo sem servidor (mínimo 10 s)",pin:"PIN (8 a 16 letras/números)"}[e.target.name]||e.target.name)}},true);
   f.onsubmit=async e=>{e.preventDefault();const F=new FormData(f);const sm=$("#saveMsg"),btn=f.querySelector("button.acc.big");
     sm.style.color="var(--mut)";sm.textContent="Salvando…";btn.disabled=true;
-    const b={name:F.get("name"),release_ms:Math.round(+F.get("release_s")*1000),policy:F.get("policy"),grace_s:+F.get("grace_s"),egress_ok:F.get("egress_ok")==="on",pin:F.get("pin"),auto_update:F.get("auto_update")==="on",beta:F.get("beta")==="on"};
+    const b={name:F.get("name"),release_ms:Math.round(+F.get("release_s")*1000),policy:F.get("policy"),grace_s:+F.get("grace_s"),egress_ok:F.get("egress_ok")==="on",pin:F.get("pin"),auto_update:F.get("auto_update")==="on",beta:F.get("beta")==="on",notes:F.get("notes")};
     try{const r=await api("PATCH","/api/devices/"+d.id,b);const ok=r.delivered?"✓ Salvo e enviado ao dispositivo":"✓ Salvo · aplica quando ele reconectar";
       sm.style.color="var(--ok)";sm.textContent=ok+" ("+hm(Date.now()/1000)+")";toast(ok)}
     catch(err){const m=err instanceof TypeError?"Sem internet: os ajustes só salvam com conexão. No local, use o portal do dispositivo (botão 4 s · Configurações avançadas).":err.message;
       sm.style.color="var(--bad)";sm.textContent="✗ "+m;toast(m)}
     finally{btn.disabled=false}};
   return f}
+
+/* ---------- hardware e rede pelo painel (firmware 2.6.0+) ---------- */
+function hwSection(d){
+  const known=d.active_high!=null,off=!d.online;
+  const note=off?"O ponto precisa estar online para estes ajustes.":!known?"Atualize o firmware para 2.6.0 ou mais novo para usar estes ajustes.":"Aplicam na hora, sem modo configuração.";
+  const pol=el("select",{disabled:off||!known,onchange:async e=>{const v=+e.target.value;
+      if(!confirm(`Mudar a polaridade do relé de "${d.name}"? A fechadura muda na hora: confira se ficou TRANCADA e, se não, volte a opção.`)){e.target.value=d.active_high;return}
+      try{await api("PATCH","/api/devices/"+d.id,{active_high:v});toast("Polaridade alterada")}catch(err){e.target.value=d.active_high;toast(err.message)}}},
+    el("option",{value:1,selected:d.active_high===1},"Ativo em nível ALTO (padrão ESP-01S Relay)"),
+    el("option",{value:0,selected:d.active_high===0},"Ativo em nível BAIXO (invertido)"));
+  const ap=el("input",{value:d.ap_name||"",maxlength:32,placeholder:"VENUE_Lock-"+(d.host||d.uuid),disabled:off||!known});
+  const wbox=el("div",{});
+  return el("div",{},
+    el("div",{class:"section-title"},"Hardware e rede"),
+    el("div",{class:"small mut"},note),
+    el("label",{class:"f"},"Polaridade do relé"),pol,
+    el("label",{class:"f"},"Nome da rede de configuração (vazio = padrão)"),ap,
+    el("button",{type:"button",style:"margin-top:8px",disabled:off||!known,onclick:async e=>{e.currentTarget.disabled=true;
+      try{await api("PATCH","/api/devices/"+d.id,{ap_name:ap.value.trim()});toast("Nome da rede salvo: vale na próxima vez que a configuração abrir")}catch(err){toast(err.message)}finally{e.target.disabled=false}}},"Salvar nome da rede"),
+    el("label",{class:"f"},"Wi-Fi"),
+    el("div",{class:"small"},"Rede atual: ",el("b",{},d.wifi_ssid||"—")),
+    el("button",{type:"button",class:"full",style:"margin-top:8px",disabled:off||!known,onclick:()=>wifiPanel(d,wbox)},"📶 Trocar Wi-Fi"),wbox,
+    el("button",{type:"button",class:"full",style:"margin-top:8px",onclick:()=>copyPanel(d,wbox)},"Copiar estes ajustes para outras portas"))}
+
+function wifiPanel(d,box){
+  const ssid=el("input",{placeholder:"Nome da rede (2,4 GHz)",maxlength:32,autocapitalize:"none"});
+  const pw=el("input",{type:"password",placeholder:"Senha do Wi-Fi (vazia se for aberta)",maxlength:63,autocomplete:"off"});
+  const nets=el("div",{class:"small mut",style:"margin-top:8px"},"Toque em Buscar redes para ver o que o ESP enxerga.");
+  const msg=el("div",{class:"small",style:"margin-top:8px"});
+  const scan=async btn=>{btn.disabled=true;nets.textContent="Buscando redes (até 15 s)…";
+    try{const r=await api("GET",`/api/devices/${d.id}/scan`);
+      nets.replaceChildren(...(r.nets.length?r.nets.map(n=>el("button",{type:"button",class:"full",style:"margin-top:6px;display:flex;justify-content:space-between",
+        onclick:()=>{ssid.value=n.s;pw.focus()}},el("span",{},n.s),el("span",{class:"mut"},(n.e?"🔒 ":"")+n.r+" dBm"))):[el("span",{},"Nenhuma rede 2,4 GHz encontrada.")]))}
+    catch(e){nets.textContent=e.message}finally{btn.disabled=false}};
+  box.replaceChildren(el("div",{class:"card",style:"margin-top:10px"},
+    el("button",{type:"button",class:"full",onclick:e=>scan(e.currentTarget)},"Buscar redes"),nets,ssid,pw,
+    el("button",{type:"button",class:"acc full",style:"margin-top:8px",onclick:async e=>{
+      const s=ssid.value.trim();if(!s)return(msg.style.color="var(--bad)",msg.textContent="Escolha ou digite a rede");
+      if(!confirm(`Trocar "${d.name}" para a rede "${s}"? Ela fica offline por até 30 s enquanto testa. Se não conectar, volta sozinha para "${d.wifi_ssid||"a rede atual"}".`))return;
+      e.currentTarget.disabled=true;
+      try{await api("POST",`/api/devices/${d.id}/wifi`,{ssid:s,pass:pw.value});pw.value="";msg.style.color="var(--ok)";
+        msg.textContent="✓ Enviado. Testando a rede nova: em até 1 min o ponto volta online. O resultado aparece nos Registros (Wi-Fi trocado ou Falha).";}
+      catch(err){msg.style.color="var(--bad)";msg.textContent="✗ "+err.message}finally{e.target.disabled=false}}},"Trocar Wi-Fi"),msg))}
+
+function copyPanel(d,box){
+  const others=sortedDevs().filter(x=>x.id!==d.id);
+  if(!others.length){box.replaceChildren(el("div",{class:"small mut",style:"margin-top:8px"},"Não há outras portas."));return}
+  const checks=others.map(x=>el("input",{type:"checkbox",value:x.id}));
+  const msg=el("div",{class:"small",style:"margin-top:8px"});
+  box.replaceChildren(el("div",{class:"card",style:"margin-top:10px"},
+    el("div",{class:"small mut"},`Copia de "${d.name}": tempo de liberação (${d.release_ms/1000} s), queda de internet (${d.policy==="hold"?"manter trancado":"liberar"} após ${d.grace_s} s) e atualização automática. Nome, PIN, Wi-Fi e polaridade não são copiados.`),
+    others.map((x,i)=>el("label",{class:"check"},checks[i],x.name+(x.online?"":" (offline: aplica ao reconectar)"))),
+    el("button",{type:"button",class:"acc full",style:"margin-top:8px",onclick:async e=>{
+      const ids=checks.filter(c=>c.checked).map(c=>+c.value);if(!ids.length)return(msg.textContent="Marque ao menos uma porta");
+      e.currentTarget.disabled=true;let ok=0;const bad=[];
+      for(const id of ids){const t=DEV.get(id);const pol=d.policy==="hold"&&!t.egress_ok?"release":d.policy;
+        try{await api("PATCH","/api/devices/"+id,{release_ms:d.release_ms,grace_s:d.grace_s,policy:pol,auto_update:!!d.auto_update});ok++}catch(err){bad.push(t.name+": "+err.message)}}
+      msg.style.color=bad.length?"var(--warn)":"var(--ok)";
+      msg.textContent=`✓ Aplicado em ${ok} de ${ids.length}.`+(bad.length?" Falhou: "+bad.join("; "):"")+(d.policy==="hold"?" Portas sem saída livre confirmada ficaram com 'liberar'.":"");
+      e.target.disabled=false}},"Aplicar"),msg))}
+
+async function factoryReset(d){
+  const t=prompt(`RESET DE FÁBRICA de "${d.name}": apaga o Wi-Fi e os ajustes do ESP. Ele reinicia no modo de primeira instalação (Wi-Fi aberto VENUE_Lock-…) e a porta fica LIVRE até alguém configurar no local.\n\nPara confirmar, digite o nome: ${d.name}`);
+  if(t==null)return;if(t.trim()!==d.name){toast("Nome não confere: nada foi feito");return}
+  try{await api("POST",`/api/devices/${d.id}/factory`);toast("Reset enviado: o ESP reinicia em instantes")}catch(e){toast(e.message)}}
 
 function integrationView(d){
   const ver=`${location.origin}/external/api/get?token=${d.api_token}&d0`,act=`${location.origin}/external/api/update?token=${d.api_token}`;

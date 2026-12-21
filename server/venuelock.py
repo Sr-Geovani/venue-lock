@@ -43,7 +43,7 @@ except ImportError:
     sys.stderr.write("aiohttp não instalado: pip install 'aiohttp>=3.9'\n")
     sys.exit(2)
 
-VERSION = "3.0.5"
+VERSION = "3.1.0"
 LOG = logging.getLogger("venuelock")
 
 USER_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
@@ -115,6 +115,10 @@ DEVICE_MIGRATIONS = [
     ("maxblk", "INTEGER"),
     ("uptime", "INTEGER"),
     ("beta", "INTEGER NOT NULL DEFAULT 0"),
+    ("active_high", "INTEGER"),  # informados pelo ESP ao conectar (firmware 2.6.0+)
+    ("ap_name", "TEXT"),
+    ("wifi_ssid", "TEXT"),
+    ("notes", "TEXT"),           # endereço, contato, observações do ponto
     ("armed_at", "REAL"),
     ("unlock_alerted", "INTEGER NOT NULL DEFAULT 0"),
     ("mem_alerted", "INTEGER NOT NULL DEFAULT 0"),
@@ -324,7 +328,8 @@ class Store:
                    "fw", "ip", "host", "rssi", "boot", "last_seen",
                    "api_token", "open_value", "auto_update", "ota_ver", "ota_at", "blocked",
                    "heap", "heap_min", "maxblk", "uptime", "beta",
-                   "armed_at", "unlock_alerted", "mem_alerted"}
+                   "armed_at", "unlock_alerted", "mem_alerted",
+                   "active_high", "ap_name", "wifi_ssid", "notes"}
         if set(f) - allowed:
             raise ValueError(f"campos inválidos: {set(f) - allowed}")
         if f:
@@ -367,7 +372,8 @@ class Hub:
         v = {k: d[k] for k in ("id", "uuid", "name", "policy", "grace_s", "release_ms", "pin", "egress_ok",
                                "armed", "fw", "ip", "host", "rssi", "boot", "last_seen", "created_at",
                                "api_token", "open_value", "auto_update", "blocked",
-                               "heap", "heap_min", "maxblk", "uptime", "beta")}
+                               "heap", "heap_min", "maxblk", "uptime", "beta",
+                               "active_high", "ap_name", "wifi_ssid", "notes")}
         v["owner"] = d.get("owner")
         v["host"] = host_slug(d["name"], d["uuid"])  # nome.local acompanha o nome do app
         c = self.conns.get(d["id"])
@@ -644,6 +650,26 @@ async def h_device_patch(request: web.Request) -> web.Response:
         if not 1000 <= r <= 60000:
             raise ValueError("release_ms: 1000 a 60000")
         f["release_ms"] = r
+    if "notes" in b:
+        notes = str(b["notes"] or "").strip()
+        if len(notes) > 300:
+            raise ValueError("observações: até 300 caracteres")
+        f["notes"] = notes
+    hw: dict[str, Any] = {}  # vai direto para o ESP (precisa estar online)
+    if "active_high" in b and b["active_high"] is not None:
+        hw["ah"] = 1 if int(b["active_high"]) else 0
+    if "ap_name" in b and b["ap_name"] is not None:
+        ap = str(b["ap_name"]).strip()
+        if len(ap) > 32 or not all(0x20 <= ord(ch) <= 0x7E for ch in ap):
+            raise ValueError("nome da rede de configuração: até 32 caracteres, sem acentos")
+        hw["ap"] = ap
+    hw = {k: v for k, v in hw.items() if v != d[{"ah": "active_high", "ap": "ap_name"}[k]]}
+    if hw:
+        err, _ = await esp_request(request.app, d, "set", hw)
+        if err:
+            raise esp_fail(err)
+        f.update({"active_high": hw["ah"]} if "ah" in hw else {})
+        f.update({"ap_name": hw["ap"]} if "ap" in hw else {})
     if "pin" in b:
         pin = str(b["pin"]).strip()
         if not re.fullmatch(r"[0-9A-Za-z]{8,16}", pin):
@@ -684,7 +710,44 @@ async def h_device_delete(request: web.Request) -> web.Response:
     return web.json_response({"deleted": d["id"]})
 
 
-async def send_cmd(app: web.Application, d: dict, a: str, source: str, detail: str = "") -> str:
+async def esp_request(app: web.Application, d: dict, a: str, extra: dict | None = None,
+                      timeout: float = CMD_TIMEOUT) -> tuple[str, dict]:
+    """Pedido assinado ao ESP com resposta. ('', resposta) se ok; senão (motivo, {})."""
+    c = app[HUB].conns.get(d["id"])
+    if c is None:
+        return "offline", {}
+    cid = next(CMD_IDS)
+    fut = asyncio.get_running_loop().create_future()
+    c.pending[cid] = fut
+    try:
+        await c.send_signed({"k": "cmd", "id": cid, "a": a, **(extra or {})})
+        res = await asyncio.wait_for(fut, timeout)
+    except (asyncio.TimeoutError, ConnectionError, RuntimeError):
+        return "timeout", {}
+    finally:
+        c.pending.pop(cid, None)
+    return ("" if res.get("ok") else str(res.get("e") or "erro")), res
+
+
+ESP_ERRORS = {
+    "offline": "dispositivo offline: precisa estar online para isso",
+    "timeout": "o dispositivo não respondeu a tempo",
+    "acao_invalida": "este dispositivo precisa do firmware 2.6.0 ou mais novo (Atualizar fw)",
+    "portal_ativo": "o dispositivo está em modo configuração",
+    "wifi_em_teste": "já existe uma troca de Wi-Fi em andamento",
+    "ssid_invalido": "nome da rede inválido (1 a 32 caracteres)",
+    "senha_invalida": "senha do Wi-Fi: 8 a 63 caracteres (ou vazia para rede aberta)",
+    "ap_invalido": "nome da rede de configuração: até 32 caracteres, sem acentos",
+    "duracao_invalida": "tempo de liberação inválido (1 a 240 min)",
+}
+
+
+def esp_fail(err: str) -> web.HTTPException:
+    return fail(web.HTTPConflict, ESP_ERRORS.get(err, f"recusado pelo dispositivo: {err}"))
+
+
+async def send_cmd(app: web.Application, d: dict, a: str, source: str, detail: str = "",
+                   extra: dict | None = None) -> str:
     """Envia comando assinado e espera o ACK. Retorna '' se ok, senão o motivo (offline/timeout/recusa)."""
     st, hub = app[STORE], app[HUB]
     c = hub.conns.get(d["id"])
@@ -695,18 +758,10 @@ async def send_cmd(app: web.Application, d: dict, a: str, source: str, detail: s
     if c is None:
         st.event(d["id"], a, source, "recusado: offline" + suffix)
         return "offline"
-    cid = next(CMD_IDS)
-    fut = asyncio.get_running_loop().create_future()
-    c.pending[cid] = fut
-    try:
-        await c.send_signed({"k": "cmd", "id": cid, "a": a})
-        res = await asyncio.wait_for(fut, CMD_TIMEOUT)
-    except (asyncio.TimeoutError, ConnectionError, RuntimeError) as exc:
-        st.event(d["id"], a, source, f"sem confirmação ({type(exc).__name__})" + suffix)
+    err, _ = await esp_request(app, d, a, extra)
+    if err == "timeout":
+        st.event(d["id"], a, source, "sem confirmação" + suffix)
         return "timeout"
-    finally:
-        c.pending.pop(cid, None)
-    err = "" if res.get("ok") else str(res.get("e") or "erro")
     st.event(d["id"], a, source, ("ok" if not err else f"recusado: {err}") + suffix)
     LOG.info("cmd %s -> %s (%s): %s", a, d["uuid"], source, err or "ok")
     return err
@@ -720,7 +775,13 @@ async def h_cmd(request: web.Request) -> web.Response:
         raise ValueError(f"a deve ser um de {ACTIONS}")
     if a == "portal" and role_of(u) == "operator":
         raise fail(web.HTTPForbidden, "apenas administrador ou dono abre a configuração")
-    err = await send_cmd(request.app, d, a, f"app:{u['username']}")
+    extra, detail = None, ""
+    if b.get("min") is not None:
+        mins = int(b["min"])
+        if a != "release" or not 1 <= mins <= 240:
+            raise ValueError("min: só para liberar, de 1 a 240")
+        extra, detail = {"ms": mins * 60000}, f"por {mins} min"
+    err = await send_cmd(request.app, d, a, f"app:{u['username']}", detail, extra)
     if err == "offline":
         raise fail(web.HTTPConflict, "dispositivo offline: use o acesso local (mesma rede Wi-Fi)")
     if err == "timeout":
@@ -734,7 +795,43 @@ async def h_cmd(request: web.Request) -> web.Response:
     if err == "acao_invalida" and a == "portal":
         raise fail(web.HTTPConflict, "este dispositivo precisa do firmware 2.5.2 ou mais novo (Atualizar fw)")
     if err:
-        raise fail(web.HTTPConflict, f"recusado pelo dispositivo: {err}")
+        raise esp_fail(err)
+    return web.json_response({"ok": True})
+
+
+async def h_device_wifi(request: web.Request) -> web.Response:
+    """Troca o Wi-Fi pelo painel. O ESP testa a rede nova e volta para a antiga se não conectar.
+    A senha só passa pelo canal assinado do ESP: não fica gravada no servidor."""
+    u, d = owned_device(request)
+    b = await body_json(request)
+    ssid, pw = str(b.get("ssid", "")).strip(), str(b.get("pass", ""))
+    if not 1 <= len(ssid.encode()) <= 32:
+        raise ValueError("nome da rede: 1 a 32 caracteres")
+    if pw and not 8 <= len(pw) <= 63:
+        raise ValueError("senha do Wi-Fi: 8 a 63 caracteres (ou vazia para rede aberta)")
+    err, _ = await esp_request(request.app, d, "wifi", {"s": ssid, "p": pw})
+    if err:
+        raise esp_fail(err)
+    request.app[STORE].event(d["id"], "config", f"app:{u['username']}", f"Wi-Fi: testando {ssid}")
+    return web.json_response({"ok": True})
+
+
+async def h_device_scan(request: web.Request) -> web.Response:
+    _, d = owned_device(request)
+    err, res = await esp_request(request.app, d, "scan", timeout=15)
+    if err:
+        raise esp_fail(err)
+    nets = res.get("nets") if isinstance(res.get("nets"), dict) else {}
+    return web.json_response({"nets": nets.get("nets", []) if isinstance(nets, dict) else []})
+
+
+async def h_device_factory(request: web.Request) -> web.Response:
+    u, d = owned_device(request)
+    err, _ = await esp_request(request.app, d, "factory")
+    if err:
+        raise esp_fail(err)
+    request.app[STORE].event(d["id"], "factory", f"app:{u['username']}", "Wi-Fi e ajustes apagados")
+    LOG.warning("reset de fábrica de %s por %s", d["uuid"], u["username"])
     return web.json_response({"ok": True})
 
 
@@ -1029,7 +1126,7 @@ async def h_device_ota(request: web.Request) -> web.Response:
 # Categorias do log (filtro do app)
 EVENT_CATS = {
     "acesso": ("release", "relock", "lock", "unlock", "ignorado"),
-    "conexao": ("online", "offline", "srv_off", "queda_libera", "queda_fim", "ap_emerg", "boot"),
+    "conexao": ("online", "offline", "srv_off", "queda_libera", "queda_fim", "ap_emerg", "boot", "wifi_ok", "wifi_falha"),
 }
 
 
@@ -1193,6 +1290,9 @@ async def ws_esp(request: web.Request) -> web.WebSocketResponse:
     st.update_device(did, fw=str(hello.get("fw", ""))[:24], ip=str(hello.get("ip", ip))[:45],
                      host=str(hello.get("host", ""))[:40], rssi=int(hello.get("rssi", 0)),
                      boot=str(hello.get("boot", ""))[:160], last_seen=time.time(), mem_alerted=0)
+    if "ah" in hello:  # firmware 2.6.0+: o ESP é a fonte da polaridade, do nome da rede e do Wi-Fi atual
+        st.update_device(did, active_high=1 if hello.get("ah") else 0, ap_name=str(hello.get("ap") or "")[:32],
+                         wifi_ssid=str(hello.get("ssid") or "")[:32])
     st.set_armed(did, 1 if hello.get("armed") else 0)
     lcfg = hello.get("lcfg")
     if isinstance(lcfg, dict):
@@ -1784,6 +1884,9 @@ def build_app(store: Store, fwdir: str) -> web.Application:
     r.add_patch(r"/api/devices/{id:\d+}", h_device_patch)
     r.add_delete(r"/api/devices/{id:\d+}", h_device_delete)
     r.add_post(r"/api/devices/{id:\d+}/cmd", h_cmd)
+    r.add_post(r"/api/devices/{id:\d+}/wifi", h_device_wifi)
+    r.add_get(r"/api/devices/{id:\d+}/scan", h_device_scan)
+    r.add_post(r"/api/devices/{id:\d+}/factory", h_device_factory)
     r.add_post("/api/devices/bulk", h_bulk)
     r.add_get(r"/api/devices/{id:\d+}/events", h_events)
     r.add_get("/api/outages", h_outages)

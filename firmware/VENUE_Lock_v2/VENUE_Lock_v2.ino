@@ -29,7 +29,7 @@ extern "C" {
 #include <user_interface.h>
 }
 
-#define FW_VERSION      "2.5.6"     // mude a cada nova versão antes de exportar o .bin
+#define FW_VERSION      "2.6.0"     // mude a cada nova versão antes de exportar o .bin
 
 // ============================ CONFIGURAÇÃO FIXA ==============================
 // Gravada no firmware: o instalador NÃO vê nem altera. No portal do ESP só
@@ -136,6 +136,16 @@ uint32_t lastQ = 0, lastLinkMs = 0, lastPingMs = 0;
 bool offlineFree = false, localLockOverride = false;
 bool pulseActive = false;
 uint32_t pulseStart = 0;
+uint32_t pulseMs = 0;        // duração da liberação em andamento
+uint32_t nextPulseMs = 0;    // "liberar por X min" pedido pelo painel (0 = tempo padrão)
+bool factoryPending = false; // reset de fábrica pedido pelo painel: aplica antes de reiniciar
+
+// Troca de Wi-Fi pelo painel: testa a rede nova e volta sozinho para a antiga se não conectar
+enum RwState : uint8_t { RW_IDLE, RW_START, RW_TRY };
+RwState rwState = RW_IDLE;
+char rwSsid[33], rwPass[65];
+uint32_t rwStart = 0;
+static const uint32_t RW_TRY_MS = 25000;
 bool relayOn = false;
 bool portalMode = false;
 bool portalRemote = false;  // aberto pelo app: a porta mantém o estado (ninguém no local)
@@ -405,8 +415,14 @@ String doAction(const String& a, const char* src) {
     return "bloqueado";
   }
   if (a == "release") {
-    pulseActive = true; pulseStart = millis();
-    logEvent("release", src);
+    uint32_t want = nextPulseMs ? nextPulseMs : cfg.releaseMs;
+    nextPulseMs = 0;
+    uint32_t el = millis() - pulseStart;
+    bool longerRunning = pulseActive && pulseMs > el && pulseMs - el > want;  // não encurta "liberar por 30 min"
+    if (!longerRunning) { pulseStart = millis(); pulseMs = want; }
+    pulseActive = true;
+    if (want != cfg.releaseMs) { char d[20]; snprintf(d, sizeof(d), "por %u min", (unsigned)(want / 60000)); logEvent("release", src, d); }
+    else logEvent("release", src);
   } else if (a == "lock") {
     if (!cfg.armed) { cfg.armed = 1; cfgSave(); }
     if (offlineFree) { offlineFree = false; localLockOverride = true; }
@@ -433,6 +449,37 @@ String doAction(const String& a, const char* src) {
 }
 
 // ------------------------------------------------------------------ websocket (servidor)
+// Ajustes de hardware pelo painel (aplicam na hora)
+String applySet(JsonDocument& d) {
+  bool ch = false;
+  if (!d["ah"].isNull()) {
+    uint8_t ah = d["ah"].as<int>() ? 1 : 0;
+    if (ah != cfg.activeHigh) {
+      cfg.activeHigh = ah; ch = true;
+      digitalWrite(RELAY_GPIO, (relayOn == (bool)cfg.activeHigh) ? HIGH : LOW);  // mesmo estado, nova polaridade
+      LOGF("[cfg] polaridade pelo painel: ativo %s", ah ? "ALTO" : "BAIXO");
+    }
+  }
+  if (!d["ap"].isNull()) {
+    String ap = d["ap"].as<String>(); ap.trim();
+    if (ap.length() > 32) return "ap_invalido";
+    for (size_t i = 0; i < ap.length(); i++) if (ap[i] < 0x20 || ap[i] > 0x7e) return "ap_invalido";
+    if (strcmp(ap.c_str(), cfg.ap)) { strlcpy(cfg.ap, ap.c_str(), sizeof(cfg.ap)); ch = true; }
+  }
+  if (ch) cfgSave();
+  return "";
+}
+
+String startRemoteWifi(const char* s, const char* p) {
+  if (rwState != RW_IDLE) return "wifi_em_teste";
+  size_t ls = strlen(s), lp = strlen(p);
+  if (!ls || ls > 32) return "ssid_invalido";
+  if (lp && (lp < 8 || lp > 63)) return "senha_invalida";
+  strlcpy(rwSsid, s, sizeof(rwSsid)); strlcpy(rwPass, p, sizeof(rwPass));
+  rwState = RW_START; rwStart = millis() + 1500;  // dá tempo do ACK sair antes de largar a rede atual
+  return "";
+}
+
 void handleSigned(const char* p, const char* s) {
   String expect = hmacHex(dkey, 32, String(clientNonce) + "|" + p);
   if (!ctEqual(expect, String(s))) { LOGF("[ws] assinatura inválida: descartado"); return; }
@@ -484,10 +531,22 @@ void handleSigned(const char* p, const char* s) {
   } else if (!strcmp(k, "cmd")) {
     uint32_t id = d["id"] | 0;
     String a = d["a"] | "";
-    String err = (a == "status") ? "acao_invalida" : doAction(a, "app");
     JsonDocument r;
+    String err;
+    if (a == "status") err = "acao_invalida";
+    else if (portalMode) err = "portal_ativo";
+    else if (a == "set") err = applySet(d);
+    else if (a == "wifi") err = startRemoteWifi(d["s"] | "", d["p"] | "");
+    else if (a == "scan") { buildScanCache(WiFi.scanNetworks(false, false)); r["nets"] = serialized(scanCache); }
+    else if (a == "factory") { factoryPending = true; restartAt = millis() + 1500; }
+    else {
+      uint32_t ms = d["ms"] | 0;
+      if (ms && (a != "release" || ms < 60000UL || ms > 14400000UL)) err = "duracao_invalida";
+      else { nextPulseMs = ms; err = doAction(a, "app"); nextPulseMs = 0; }
+    }
     r["t"] = "ack"; r["id"] = id; r["ok"] = err.length() == 0; r["e"] = err;
     sendJson(r);
+    scanCache = "";
   }
 }
 
@@ -516,6 +575,7 @@ void wsEvent(WStype_t type, uint8_t* payload, size_t len) {
         h["boot"] = ESP.getResetInfo(); h["tag"] = FW_TAG;  // inclui exceção/endereço se travou
         h["heap"] = ESP.getFreeHeap(); h["maxblk"] = ESP.getMaxFreeBlockSize();
         h["otafree"] = ESP.getFreeSketchSpace();  // espaço para a próxima atualização
+        h["ah"] = cfg.activeHigh; h["ap"] = cfg.ap; h["ssid"] = cfg.ssid;  // o painel mostra e altera
         if (cfg.lcfgDirty) {
           JsonObject l = h["lcfg"].to<JsonObject>();
           l["policy"] = cfg.policy == POLICY_HOLD ? "hold" : "release";
@@ -1064,6 +1124,37 @@ const char* wifiReason(wl_status_t st) {
   }
 }
 
+void remoteWifiTick() {
+  if (rwState == RW_IDLE) return;
+  lastLinkMs = millis();  // o teste não conta como queda de internet (porta não libera)
+  if (rwState == RW_START) {
+    if ((int32_t)(millis() - rwStart) < 0) return;
+    LOGF("[wifi] painel: testando \"%s\"", rwSsid);
+    if (mdnsUp) { MDNS.close(); mdnsUp = false; }
+    WiFi.disconnect(false);
+    WiFi.begin(rwSsid, rwPass);
+    rwStart = millis(); rwState = RW_TRY;
+    return;
+  }
+  wl_status_t st = WiFi.status();
+  uint32_t el = millis() - rwStart;
+  if (st == WL_CONNECTED) {
+    strlcpy(cfg.ssid, rwSsid, sizeof(cfg.ssid)); strlcpy(cfg.pass, rwPass, sizeof(cfg.pass)); cfgSave();
+    LOGF("[wifi] painel: rede nova ok");
+    logEvent("wifi_ok", "painel", rwSsid);
+  } else if (el > RW_TRY_MS || (el > 6000 && (st == WL_WRONG_PASSWORD || st == WL_NO_SSID_AVAIL || st == WL_CONNECT_FAILED))) {
+    char e[56]; snprintf(e, sizeof(e), "%.24s: %s", rwSsid, wifiReason(st));
+    LOGF("[wifi] painel: falhou (%s), voltando para \"%s\"", wifiReason(st), cfg.ssid);
+    logEvent("wifi_falha", "painel", e);
+    WiFi.disconnect(false);
+    WiFi.begin(cfg.ssid, cfg.pass);
+  } else {
+    return;
+  }
+  memset(rwPass, 0, sizeof(rwPass));
+  rwState = RW_IDLE;
+}
+
 void wifiTick() {
   uint32_t now = millis();
   wl_status_t st = WiFi.status();
@@ -1166,7 +1257,7 @@ void buttonTick() {
   if (down) { pressedAt = now; longFired = false; }
   else if (!longFired && now - pressedAt < 1500) {
     if (!portalMode) doAction("release", "botao");
-    else if (portalRemote) { pulseActive = true; pulseStart = millis(); applyRelay(); }  // saída continua com o portal remoto
+    else if (portalRemote) { pulseActive = true; pulseStart = millis(); pulseMs = cfg.releaseMs; applyRelay(); }  // saída continua com o portal remoto
   }
 #endif
 }
@@ -1275,16 +1366,19 @@ void loop() {
   web.handleClient();
   buttonTick();
 
-  if (pulseActive && millis() - pulseStart >= cfg.releaseMs) {  // millis() atual: o comando pode ter chegado depois de 'now'
+  if (pulseActive && millis() - pulseStart >= pulseMs) {  // millis() atual: o comando pode ter chegado depois de 'now'
     pulseActive = false;
     applyRelay();
     if (relayOn) {  // só registra se voltou a trancar de fato (não no modo destrancado/queda)
-      char d[16]; snprintf(d, sizeof(d), "após %us", (unsigned)((cfg.releaseMs + 500) / 1000));
+      char d[20];
+      if (pulseMs >= 120000) snprintf(d, sizeof(d), "após %u min", (unsigned)((pulseMs + 30000) / 60000));
+      else snprintf(d, sizeof(d), "após %us", (unsigned)((pulseMs + 500) / 1000));
       logEvent("relock", "auto", d);
     }
   }
   if (restartAt && (int32_t)(now - restartAt) >= 0) {
     LOGF("[boot] reiniciando");
+    if (factoryPending) { cfgDefaults(); cfgSave(); LOGF("[cfg] reset de fábrica pelo painel"); }
     delay(50);
     ESP.restart();
   }
@@ -1305,7 +1399,8 @@ void loop() {
     return;
   }
 
-  wifiTick();
+  remoteWifiTick();
+  if (rwState == RW_IDLE) wifiTick();
   if (apFallback) { dns.processNextRequest(); wifiTestTick(); }
   if (mdnsUp) MDNS.update();
   if (!wsAuthed) {
@@ -1314,7 +1409,7 @@ void loop() {
     if (want != wsRetryMs) { wsRetryMs = want; ws.setReconnectInterval(want); }
   } else if (wsRetryMs != 5000) { wsRetryMs = 5000; ws.setReconnectInterval(5000); }
   bool localPriority = !wsAuthed && localActiveUntil && (int32_t)(localActiveUntil - now) > 0;
-  if (!localPriority) ws.loop();  // alguém usando a página local: não trava o ESP tentando o servidor
+  if (!localPriority && rwState == RW_IDLE) ws.loop();  // alguém usando a página local: não trava o ESP tentando o servidor
   offlineTick();
 
   // OTA só com porta em repouso (sem pulso de liberação em andamento)
