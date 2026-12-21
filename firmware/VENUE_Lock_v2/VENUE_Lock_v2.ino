@@ -31,7 +31,7 @@ extern "C" {
 #include <user_interface.h>
 }
 
-#define FW_VERSION      "2.6.9"     // mude a cada nova versão antes de exportar o .bin
+#define FW_VERSION      "2.7.0"     // mude a cada nova versão antes de exportar o .bin
 
 // ============================ CONFIGURAÇÃO FIXA ==============================
 // Gravada no firmware: o instalador NÃO vê nem altera. No portal do ESP só
@@ -108,7 +108,18 @@ struct ConfigV3 {
   uint8_t lcfgDirty, blocked;
   uint32_t crc;
 };
-static_assert(sizeof(Config) <= 512, "Config maior que a EEPROM reservada");
+// Chave própria da trava (2.7.0+): fica no fim da EEPROM, fora do Config, então o reset de
+// fábrica (que apaga Wi-Fi e ajustes) não apaga a identidade. Vale só para o uuid gravado junto.
+struct KeyBox {
+  uint32_t magic, gen;
+  uint8_t key[32];
+  char uuid[33];
+  uint8_t pad[3];
+  uint32_t crc;
+};
+static const uint32_t KEY_MAGIC = 0x564C4B59;  // "VLKY"
+static const int KEYBOX_ADDR = 512 - sizeof(KeyBox);
+static_assert(sizeof(Config) <= (size_t)KEYBOX_ADDR, "Config invade a área da chave própria");
 static_assert(sizeof(ConfigV3) == 364, "ConfigV3 precisa ser idêntico ao layout gravado pelo firmware 2.5.3");
 
 struct Ev { uint32_t at; char k[14]; char src[8]; char d[56]; };
@@ -363,9 +374,45 @@ void cfgLoad() {
   cfg.activeHigh = cfg.activeHigh ? 1 : 0;
 }
 
+KeyBox kbox;
+bool keyOwn = false;
+uint8_t rekeyNew[32];
+uint32_t rekeyApplyAt = 0;
+
+uint32_t kboxCrc() { return cfgCrc((const uint8_t*)&kbox, offsetof(KeyBox, crc)); }
+
 void deriveDeviceKey() {
-  String m = String("dev:") + cfg.uuid;
+  EEPROM.get(KEYBOX_ADDR, kbox);
+  kbox.uuid[32] = 0;
+  keyOwn = kbox.magic == KEY_MAGIC && kbox.crc == kboxCrc() && !strcmp(kbox.uuid, cfg.uuid);
+  if (keyOwn) { memcpy(dkey, kbox.key, 32); return; }  // chave própria: o secret da conta não é usado
+  String m = String("dev:") + cfg.uuid;  // chave de fábrica: derivada do secret gravado no firmware
   hmacSha256((const uint8_t*)cfg.secret, strlen(cfg.secret), m.c_str(), m.length(), dkey);
+}
+
+// Recebe a chave nova cifrada com a atual: chave = e XOR HMAC(atual, "rekey|" + n).
+// Confere com c = HMAC(nova, "rekey-ok") antes de gravar, para nunca gravar lixo.
+String startRekey(const char* n, const char* e, const char* c) {
+  if (strlen(n) != 32 || strlen(e) != 64 || strlen(c) != 16) return "rekey_invalido";
+  uint8_t stream[32];
+  String m = String("rekey|") + n;
+  hmacSha256(dkey, 32, m.c_str(), m.length(), stream);
+  for (int i = 0; i < 32; i++) {
+    auto hv = [](char ch) -> int { return ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : -1; };
+    int hi = hv(e[2 * i]), lo = hv(e[2 * i + 1]);
+    if (hi < 0 || lo < 0) return "rekey_invalido";
+    rekeyNew[i] = (uint8_t)((hi << 4) | lo) ^ stream[i];
+  }
+  if (!ctEqualExact(hmacHex(rekeyNew, 32, "rekey-ok").substring(0, 16), String(c))) return "rekey_invalido";
+  KeyBox nb; memset(&nb, 0, sizeof(nb));
+  nb.magic = KEY_MAGIC; nb.gen = (keyOwn ? kbox.gen : 0) + 1;
+  memcpy(nb.key, rekeyNew, 32); strlcpy(nb.uuid, cfg.uuid, sizeof(nb.uuid));
+  kbox = nb; kbox.crc = kboxCrc();
+  EEPROM.put(KEYBOX_ADDR, kbox);
+  if (!EEPROM.commit()) { deriveDeviceKey(); return "eeprom"; }
+  LOGF("[chave] chave própria nº %u gravada: reconectando com ela", (unsigned)kbox.gen);
+  rekeyApplyAt = millis() + 600; if (!rekeyApplyAt) rekeyApplyAt = 1;  // depois do ACK sair
+  return "";
 }
 
 // ------------------------------------------------------------------ relay
@@ -698,6 +745,7 @@ void handleSigned(const char* p, const char* s) {
     String err;
     if (a == "status") err = "acao_invalida";
     else if (a == "console") err = consoleStart(d["ms"] | 0);
+    else if (a == "rekey") err = startRekey(d["n"] | "", d["e"] | "", d["c"] | "");
     else if (portalMode) err = "portal_ativo";
     else if (a == "set") err = applySet(d);
     else if (a == "wifi") err = startRemoteWifi(d["s"] | "", d["p"] | "", (d["nt"] | 0) != 0);
@@ -737,7 +785,7 @@ void wsEvent(WStype_t type, uint8_t* payload, size_t len) {
         h["fw"] = FW_VERSION; h["ip"] = WiFi.localIP().toString(); h["host"] = mdnsName();
         h["rssi"] = WiFi.RSSI(); h["armed"] = (bool)cfg.armed; h["relay"] = relayOn; h["free"] = offlineFree;
         h["boot"] = ESP.getResetInfo(); h["tag"] = FW_TAG;  // inclui exceção/endereço se travou
-        h["bq"] = rtc.quick; h["bs"] = rtc.seq;
+        h["bq"] = rtc.quick; h["bs"] = rtc.seq; h["kg"] = keyOwn ? kbox.gen : 0;
         JsonArray bh = h["bh"].to<JsonArray>();  // caixa-preta: da mais antiga para a atual
         for (uint8_t i = 0; i < rtc.n; i++) {
           const BootRec& b = rtc.r[(rtc.head + i) % 8];
@@ -1623,6 +1671,12 @@ void loop() {
   }
 
   if (portalReq && !portalMode) { portalReq = false; startPortal(true); }
+  if (rekeyApplyAt && (int32_t)(now - rekeyApplyAt) >= 0) {  // passa a usar a chave nova e reconecta
+    rekeyApplyAt = 0;
+    deriveDeviceKey();
+    ws.disconnect(); wsAuthed = false;
+    lastLinkMs = millis();  // reconexão provocada: não conta como queda
+  }
 
   if (portalMode) {
     dns.processNextRequest();

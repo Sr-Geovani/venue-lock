@@ -28,6 +28,15 @@ docker inspect -f '{{.State.Running}}' venuelock 2>/dev/null | grep -q true || d
 
 VER="$(grep -oP '^#define FW_VERSION\s+"\K[^"]+' "$SRC")" || die "FW_VERSION não encontrado no código"
 PUB="$(docker exec venuelock python venuelock.py --db /data/venuelock.db fw-version 2>/dev/null | tail -1 || true)"
+# Secret da conta trocado no app: recompila a mesma versão com o secret novo (gravações por USB
+# e travas novas saem com ele; as que já têm chave própria não dependem dele)
+DBQ() { docker exec venuelock python -c "import sqlite3,sys;c=sqlite3.connect('/data/venuelock.db');$1" "${@:2}"; }
+SECRET_FP="$(DBQ "import hashlib;r=c.execute('select secret from users where username=?',(sys.argv[1],)).fetchone();print(hashlib.sha256(r[0].encode()).hexdigest()[:16] if r else '')" "$ACCOUNT")"
+BUILT_FP="$(DBQ "r=c.execute(\"select value from meta where key='fw_secret_fp'\").fetchone();print(r[0] if r else '')")"
+if [[ -n $SECRET_FP && -n $BUILT_FP && $SECRET_FP != "$BUILT_FP" && $FORCE != "--force" ]]; then
+  log "o secret da conta mudou desde a última compilação: recompilando $VER com o secret novo"
+  FORCE="--force"
+fi
 if [[ $VER == "$PUB" && $FORCE != "--force" ]]; then
   log "firmware $VER já está publicado. Nada a fazer (use --force para recompilar)."
   exit 0
@@ -95,5 +104,6 @@ log "Tamanho: $SIZE bytes, comprimido $GZSIZE bytes (a atualização pelo ar vai
 install -o 1000 -g 1000 -m 600 "$BIN" "$DIR/data/incoming.bin"
 docker exec venuelock python venuelock.py --db /data/venuelock.db publish-fw /data/incoming.bin
 rm -f "$DIR/data/incoming.bin"
+[[ -n $SECRET_FP ]] && DBQ "c.execute(\"insert into meta(key,value) values('fw_secret_fp',?) on conflict(key) do update set value=excluded.value\",(sys.argv[1],));c.commit()" "$SECRET_FP"
 log "Pronto: $VER publicado ($SIZE bytes). ESPs online com atualização automática instalam em até 1 minuto."
 log "Acompanhe no app: Dispositivos -> Log (ota_enviado / ota_ok)."

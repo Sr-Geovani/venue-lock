@@ -45,7 +45,7 @@ except ImportError:
     sys.stderr.write("aiohttp não instalado: pip install 'aiohttp>=3.9'\n")
     sys.exit(2)
 
-VERSION = "3.2.2"
+VERSION = "3.3.0"
 LOG = logging.getLogger("venuelock")
 
 USER_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
@@ -133,11 +133,18 @@ DEVICE_MIGRATIONS = [
     ("rssi_avg", "REAL"),        # média móvel do sinal
     ("weak_since", "REAL"),      # sinal fraco (média < -80 dBm) desde
     ("lat_ms", "INTEGER"),       # tempo até o ESP confirmar o último comando
+    ("dkey", "TEXT"),            # chave própria da trava (hex, firmware 2.7.0+): não depende do secret da conta
+    ("dkey_pending", "TEXT"),    # chave enviada, aguardando a trava confirmar
+    ("dkey_gen", "INTEGER NOT NULL DEFAULT 0"),
+    ("dkey_at", "REAL"),
+    ("factory_ok_until", "REAL"),  # até quando aceita a chave de fábrica numa trava que já tem chave própria
     ("armed_at", "REAL"),
     ("unlock_alerted", "INTEGER NOT NULL DEFAULT 0"),
     ("mem_alerted", "INTEGER NOT NULL DEFAULT 0"),
 ]
 USER_MIGRATIONS = [
+    ("secret_prev", "TEXT"),         # secret anterior, aceito até secret_prev_until (transição sem parar travas)
+    ("secret_prev_until", "REAL"),
     ("role", "TEXT"),
     ("parent_id", "INTEGER"),
     ("telegram_token", "TEXT"),
@@ -168,6 +175,66 @@ def hmac_hex(key: bytes, msg: str) -> str:
 
 def device_key(secret: str, uuid: str) -> bytes:
     return hmac.new(secret.encode(), f"dev:{uuid}".encode(), hashlib.sha256).digest()
+
+
+# ----------------------------------------------------------------------------- chaves por trava
+# Cada trava (firmware 2.7.0+) recebe uma chave própria, aleatória, entregue cifrada pelo canal já
+# autenticado. A partir daí o secret da conta só serve para cadastrar travas novas: trocá-lo não
+# derruba as que já migraram, e quem souber o secret não consegue se passar pelo servidor para elas.
+KEY_MIN_FW = (2, 7, 0)
+SECRET_GRACE_S = 30 * 86400  # depois de trocar o secret, o anterior vale 30 dias para quem não migrou
+
+
+def keyring_path(st: "Store") -> str:
+    return os.path.join(os.path.dirname(st.path), "keyring.jsonl")
+
+
+def keyring_add(st: "Store", user_id: int, uuid: str, key_hex: str, gen: int) -> None:
+    """Cópia só de acréscimo das chaves (fora do banco): restaurar um backup antigo do banco não
+    deixa nenhuma trava sem chave conhecida."""
+    path = keyring_path(st)
+    line = json.dumps({"u": user_id, "d": uuid, "k": key_hex, "g": gen, "ts": int(time.time())}) + "\n"
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, line.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def keyring_keys(st: "Store", user_id: int, uuid: str) -> list[str]:
+    try:
+        with open(keyring_path(st)) as f:
+            out = []
+            for line in f:
+                with contextlib.suppress(ValueError):
+                    r = json.loads(line)
+                    if r.get("u") == user_id and r.get("d") == uuid:
+                        out.append(r["k"])
+            return out[::-1]  # mais nova primeiro
+    except OSError:
+        return []
+
+
+def device_key_candidates(st: "Store", user: dict, d: dict | None, uuid: str) -> list[tuple[str, bytes]]:
+    """Chaves que a trava pode estar usando, em ordem: própria, pendente, de fábrica (secret atual e
+    anterior em transição) e, por último, o histórico do keyring (restauração de backup)."""
+    c: list[tuple[str, bytes]] = []
+    if d is not None:
+        for kind, col in (("propria", "dkey"), ("pendente", "dkey_pending")):
+            if d.get(col):
+                c.append((kind, bytes.fromhex(d[col])))
+    c.append(("fabrica", device_key(user["secret"], uuid)))
+    if user.get("secret_prev") and (user.get("secret_prev_until") or 0) > time.time():
+        c.append(("fabrica_antiga", device_key(user["secret_prev"], uuid)))
+    if d is not None:
+        known = {k for _, k in c}
+        for kh in keyring_keys(st, user["id"], uuid):
+            k = bytes.fromhex(kh)
+            if k not in known:
+                c.append(("historico", k))
+                known.add(k)
+    return c
 
 
 def hash_pw(pw: str) -> str:
@@ -354,7 +421,8 @@ class Store:
                    "heap", "heap_min", "maxblk", "uptime", "beta",
                    "armed_at", "unlock_alerted", "mem_alerted",
                    "active_high", "ap_name", "wifi_ssid", "notes", "boot_hist", "boot_quick", "boot_seq",
-                   "vcc", "vcc_min", "vcc_relay", "wifi_drops", "rssi_avg", "weak_since", "lat_ms"}
+                   "vcc", "vcc_min", "vcc_relay", "wifi_drops", "rssi_avg", "weak_since", "lat_ms",
+                   "dkey", "dkey_pending", "dkey_gen", "dkey_at", "factory_ok_until"}
         if set(f) - allowed:
             raise ValueError(f"campos inválidos: {set(f) - allowed}")
         if f:
@@ -399,6 +467,7 @@ class DevConn:
         self.pending: dict[int, asyncio.Future] = {}
         self.live: dict[str, Any] = {}
         self.since = time.time()
+        self.key_kind = ""
 
     async def send_signed(self, payload: dict) -> None:
         self.q += 1
@@ -427,6 +496,10 @@ class Hub:
         except ValueError:
             v["vcc_relay"] = None
         v.update(availability(self.st, d))
+        v["key_own"] = bool(d.get("dkey"))
+        v["key_gen"] = d.get("dkey_gen") or 0
+        v["key_at"] = d.get("dkey_at")
+        v["factory_ok_until"] = d.get("factory_ok_until")
         try:
             v["boot_hist"] = json.loads(d["boot_hist"]) if d.get("boot_hist") else []
         except ValueError:
@@ -563,9 +636,11 @@ async def h_me(request: web.Request) -> web.Response:
     r = role_of(u)
     # O secret não vai inteiro para o app: só as pontas, para reconhecer. Copiar exige a senha.
     sec = None if r == "operator" else u["secret"]
-    n_esp = request.app[STORE].one("SELECT COUNT(*) n FROM devices WHERE user_id=?", (u["id"],))["n"]
+    k = request.app[STORE].one("SELECT COUNT(*) n, SUM(dkey IS NOT NULL) own FROM devices WHERE user_id=?", (u["id"],))
+    prev_until = u.get("secret_prev_until") if u.get("secret_prev") and (u.get("secret_prev_until") or 0) > time.time() else None
     return web.json_response({"username": u["username"], "is_admin": r == "admin", "role": r,
-                              "secret_hint": f"{sec[:4]}…{sec[-4:]}" if sec else None, "esp_count": n_esp})
+                              "secret_hint": f"{sec[:4]}…{sec[-4:]}" if sec else None, "esp_count": k["n"],
+                              "esp_own_key": k["own"] or 0, "secret_prev_until": prev_until})
 
 
 def secret_guard(request: web.Request, u: dict, pw: str) -> None:
@@ -614,22 +689,32 @@ async def h_rotate_secret(request: web.Request) -> web.Response:
         raise ValueError("escreva o motivo da troca (mínimo 15 caracteres)")
     secret_guard(request, u, str(b.get("password", "")))
     st = request.app[STORE]
+    cut = bool(b.get("cut_now"))
     devs = st.q("SELECT * FROM devices WHERE user_id=?", (u["id"],))
+    waiting = [d for d in devs if not d["dkey"]]
     sec = secrets.token_urlsafe(30)
-    st.x("UPDATE users SET secret=? WHERE id=?", (sec, u["id"]))
+    if cut:
+        st.x("UPDATE users SET secret=?, secret_prev=NULL, secret_prev_until=NULL WHERE id=?", (sec, u["id"]))
+    else:  # o anterior continua valendo 30 dias para as travas que ainda não têm chave própria
+        st.x("UPDATE users SET secret=?, secret_prev=?, secret_prev_until=? WHERE id=?",
+             (sec, u["secret"], time.time() + SECRET_GRACE_S, u["id"]))
+    effect = (f"{len(devs) - len(waiting)} trava(s) com chave própria não são afetadas. " +
+              (f"{len(waiting)} sem chave própria PARAM AGORA (corte imediato)." if cut else
+               f"{len(waiting)} sem chave própria seguem com o secret antigo por 30 dias e migram ao conectar."))
     for d in devs:
         st.event(d["id"], "secret_trocado", f"app:{u['username']}", f"motivo: {reason[:200]}")
     await notify(request.app, None, "secret",
                  f"🔐 <b>Secret da conta {html_esc(u['username'])} TROCADO</b> por {html_esc(u['username'])} "
-                 f"({html_esc(client_ip(request))}).\nMotivo: {html_esc(reason[:300])}\n"
-                 f"{len(devs)} ESP(s) param de conectar até serem regravados por USB.")
+                 f"({html_esc(client_ip(request))}).\nMotivo: {html_esc(reason[:300])}\n{html_esc(effect)}")
     hub = request.app[HUB]
-    for d in request.app[STORE].q("SELECT id FROM devices WHERE user_id=?", (u["id"],)):
-        c = hub.conns.get(d["id"])
-        if c:
-            await c.ws.close(code=4004, message=b"secret rotacionado")
-    LOG.warning("SECRET TROCADO para %s por %s: %s", u["username"], client_ip(request), reason)
-    return web.json_response({"secret_hint": f"{sec[:4]}…{sec[-4:]}", "esp_count": len(devs)})
+    if cut:
+        for d in waiting:
+            c = hub.conns.get(d["id"])
+            if c:
+                await c.ws.close(code=4004, message=b"secret trocado")
+    LOG.warning("SECRET TROCADO para %s por %s (%s): %s", u["username"], client_ip(request),
+                "corte imediato" if cut else "transição 30 dias", reason)
+    return web.json_response({"secret_hint": f"{sec[:4]}…{sec[-4:]}", "esp_count": len(devs), "effect": effect})
 
 
 def user_view(st: Store, u: dict) -> dict:
@@ -962,6 +1047,47 @@ async def h_device_console(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "until": time.time() + 300 if on else 0})
 
 
+async def h_device_rekey(request: web.Request) -> web.Response:
+    """Troca a chave própria desta trava pelo ar (senha da conta)."""
+    u, d = owned_device(request)
+    secret_guard(request, u, str((await body_json(request)).get("password", "")))
+    if ver_tuple(d.get("fw")) < KEY_MIN_FW:
+        raise fail(web.HTTPConflict, "chave própria precisa do firmware 2.7.0 ou mais novo (Atualizar fw)")
+    err = await rekey(request.app, d["id"], f"pedido por {u['username']}")
+    if err:
+        raise esp_fail(err) if err in ESP_ERRORS else fail(web.HTTPConflict, err)
+    return web.json_response({"ok": True})
+
+
+async def h_device_factory_key(request: web.Request) -> web.Response:
+    """Aceita por 24 h a chave de fábrica numa trava que já tinha chave própria (regravada por USB)."""
+    u, d = owned_device(request)
+    secret_guard(request, u, str((await body_json(request)).get("password", "")))
+    until = time.time() + 86400
+    request.app[STORE].update_device(d["id"], factory_ok_until=until)
+    request.app[STORE].event(d["id"], "config", f"app:{u['username']}",
+                             "chave de fábrica aceita por 24 h (trava regravada): ao conectar ganha chave nova")
+    return web.json_response({"ok": True, "until": until})
+
+
+async def h_rekey_all(request: web.Request) -> web.Response:
+    """Troca a chave de todas as travas online da conta (2.7.0+). As offline mantêm a chave atual,
+    que continua válida: repita depois para elas."""
+    u = require_manager(request)
+    secret_guard(request, u, str((await body_json(request)).get("password", "")))
+    st, hub = request.app[STORE], request.app[HUB]
+    done, skipped = 0, []
+    for d in st.q("SELECT * FROM devices WHERE user_id=?", (u["id"],)):
+        if d["id"] not in hub.conns or ver_tuple(d["fw"]) < KEY_MIN_FW:
+            skipped.append(d["name"])
+            continue
+        if not await rekey(request.app, d["id"], f"todas, por {u['username']}"):
+            done += 1
+        else:
+            skipped.append(d["name"])
+    return web.json_response({"done": done, "skipped": skipped})
+
+
 async def h_device_factory(request: web.Request) -> web.Response:
     u, d = owned_device(request)
     err, _ = await esp_request(request.app, d, "factory")
@@ -1206,6 +1332,9 @@ def store_firmware(st: Store, fwdir: str, data: bytes, stage: str | None = None)
          "gz_md5=NULL, gz_size=NULL",
          (ver, md5, len(data), time.time()))
     ensure_gz(st, fwdir, ver)
+    prev = st.one("SELECT stage FROM firmware WHERE version=? AND published=1", (ver,))
+    if stage is None and prev:  # mesma versão recompilada (ex.: secret novo): mantém a etapa atual
+        stage = prev["stage"] if prev["stage"] in ("teste", "todos") else "todos"
     if stage not in ("teste", "todos"):
         # Com algum dispositivo de teste marcado, a versão nova vai primeiro só para ele
         stage = "teste" if st.one("SELECT id FROM devices WHERE beta=1 LIMIT 1") else "todos"
@@ -1277,16 +1406,63 @@ def ensure_gz(st: Store, fwdir: str, ver: str) -> tuple[str, int] | None:
     return md5, len(gz)
 
 
+def promote_key(st: "Store", did: int, by: str) -> None:
+    d = st.device(did)
+    if not d or not d["dkey_pending"]:
+        return
+    gen = (d["dkey_gen"] or 0) + 1
+    st.update_device(did, dkey=d["dkey_pending"], dkey_pending=None, dkey_gen=gen, dkey_at=time.time(),
+                     factory_ok_until=None)
+    st.event(did, "chave_trocada", "servidor", f"chave própria nº {gen} ativa ({by}): o secret da conta não "
+             "controla mais esta trava")
+    LOG.warning("device %s: chave própria %d ativa (%s)", did, gen, by)
+
+
+REKEYING: set[int] = set()
+
+
+async def rekey(app: web.Application, did: int, by: str) -> str:
+    """Gera uma chave nova para a trava e entrega cifrada com a chave atual da conexão.
+    A nova só vale depois que a trava confirma (e o hello seguinte prova que ela a usa)."""
+    st, hub = app[STORE], app[HUB]
+    c = hub.conns.get(did)
+    d = st.device(did)
+    if c is None or d is None:
+        return "offline"
+    if did in REKEYING:
+        return "troca_em_andamento"
+    REKEYING.add(did)
+    try:
+        new = secrets.token_bytes(32)
+        st.update_device(did, dkey_pending=new.hex())
+        keyring_add(st, d["user_id"], d["uuid"], new.hex(), (d["dkey_gen"] or 0) + 1)
+        nonce = secrets.token_hex(16)
+        stream = hmac.new(c.dkey, f"rekey|{nonce}".encode(), hashlib.sha256).digest()
+        enc = bytes(a ^ b for a, b in zip(new, stream)).hex()
+        chk = hmac.new(new, b"rekey-ok", hashlib.sha256).hexdigest()[:16]
+        err, _ = await esp_request(app, d, "rekey", {"n": nonce, "e": enc, "c": chk})
+        if err:
+            LOG.warning("rekey %s falhou: %s", d["uuid"], err)
+            return err
+        promote_key(st, did, by)
+        return ""
+    finally:
+        REKEYING.discard(did)
+
+
 async def h_fw_file(request: web.Request) -> web.StreamResponse:
     ver = request.match_info["ver"]
     path = os.path.join(request.app[FWDIR], f"{ver}.gzbin" if request.path.endswith(".gz") else f"{ver}.bin")
     if not FWVER_RE.match(ver) or not os.path.isfile(path):
         raise web.HTTPNotFound()
     # O .bin contém o secret da conta: só entrega a um ESP que prove conhecê-lo.
-    user = request.app[STORE].user_by_name(request.query.get("u", "").lower())
+    st = request.app[STORE]
+    user = st.user_by_name(request.query.get("u", "").lower())
     uuid, tok = request.query.get("d", ""), request.query.get("t", "").lower()
-    if user is None or not UUID_RE.match(uuid) or not hmac.compare_digest(
-            hmac_hex(device_key(user["secret"], uuid), f"fw|{ver}"), tok):
+    ok = user is not None and UUID_RE.match(uuid) and any(
+        hmac.compare_digest(hmac_hex(k, f"fw|{ver}"), tok)
+        for _, k in device_key_candidates(st, user, st.device_by_uuid(user["id"], uuid), uuid))
+    if not ok:
         LOG.warning("download de firmware %s negado para %s", ver, client_ip(request))
         raise web.HTTPNotFound()
     return web.FileResponse(path, headers={"Content-Type": "application/octet-stream"})
@@ -1591,19 +1767,36 @@ async def ws_esp(request: web.Request) -> web.WebSocketResponse:
     if hello.get("t") != "hello" or not UUID_RE.match(uuid) or not HEX32_RE.match(cn):
         await ws.close(code=4002, message=b"hello invalido")
         return ws
-    dkey = device_key(user["secret"], uuid)
-    if not hmac.compare_digest(hmac_hex(dkey, f"hello|{n}|{cn}"), mac):
+    d = st.device_by_uuid(user["id"], uuid)
+    key_kind, dkey = "", b""
+    for kind, k in device_key_candidates(st, user, d, uuid):
+        if hmac.compare_digest(hmac_hex(k, f"hello|{n}|{cn}"), mac):
+            key_kind, dkey = kind, k
+            break
+    if not key_kind:
         LOG.warning("esp %s/%s: assinatura inválida de %s (secret errado?)", user["username"], uuid, client_ip(request))
         await ws.close(code=4003, message=b"auth")
         return ws
-
-    d = st.device_by_uuid(user["id"], uuid)
+    had_own = d is not None and (bool(d.get("dkey")) or bool(keyring_keys(st, user["id"], uuid)))
+    if had_own and key_kind in ("fabrica", "fabrica_antiga") and (d.get("factory_ok_until") or 0) < time.time():
+        # Já tem chave própria e apareceu com a de fábrica: regravada por USB / memória apagada,
+        # ou alguém com o secret tentando se passar por ela. Só aceita se o dono liberar.
+        if not st.one("SELECT 1 FROM events WHERE device_id=? AND kind='chave_recusada' AND ts>?",
+                      (d["id"], time.time() - 3600)):
+            st.event(d["id"], "chave_recusada", "servidor",
+                     f"tentou conectar com a chave de fábrica de {client_ip(request)}, mas a trava já tem chave "
+                     "própria. Se ela foi regravada por USB, libere em Ajustes → Segurança → Aceitar chave de fábrica")
+        await ws.close(code=4003, message=b"auth")
+        return ws
+    if key_kind == "historico":
+        LOG.warning("esp %s/%s: entrou com chave do keyring (banco restaurado?)", user["username"], uuid)
     if d is None:
         d = st.create_device(user["id"], uuid, 1 if hello.get("armed", True) else 0)
         st.event(d["id"], "registrado", "esp", f"conta {user['username']}")
         LOG.info("esp novo registrado: %s/%s", user["username"], uuid)
     did = d["id"]
     c = DevConn(ws, did, dkey, cn)
+    c.key_kind = key_kind
     old = hub.conns.get(did)
     hub.conns[did] = c
     hub.portal.pop(did, None)  # voltou: a configuração terminou
@@ -1655,6 +1848,14 @@ async def ws_esp(request: web.Request) -> web.WebSocketResponse:
         ota_gz_failed(st, did, "reiniciou na versão antiga", rebooted=True)
     LOG.info("esp %s/%s online de %s", user["username"], uuid, ip)
     await c.send_signed(cfg_payload(st.device(did)))
+    if key_kind == "pendente":  # a troca anterior chegou mas a confirmação se perdeu
+        promote_key(st, did, user["username"])
+    elif key_kind == "historico":
+        st.update_device(did, dkey=dkey.hex(), dkey_pending=None)
+        st.event(did, "chave_trocada", "servidor", "chave própria recuperada do histórico (banco restaurado)")
+    if key_kind != "propria" and key_kind != "pendente" and key_kind != "historico" \
+            and ver_tuple(hello.get("fw")) >= KEY_MIN_FW:
+        asyncio.ensure_future(rekey(app, did, "automático"))
     await maybe_ota(app, st.device(did))
     await hub.push(st, did)
     try:
@@ -2252,6 +2453,9 @@ def build_app(store: Store, fwdir: str) -> web.Application:
     r.add_post("/api/me/password", h_password)
     r.add_post("/api/me/secret", h_rotate_secret)
     r.add_post("/api/me/secret/reveal", h_secret_reveal)
+    r.add_post("/api/me/rekey-all", h_rekey_all)
+    r.add_post(r"/api/devices/{id:\d+}/rekey", h_device_rekey)
+    r.add_post(r"/api/devices/{id:\d+}/factory-key", h_device_factory_key)
     r.add_route("GET", "/api/users", h_users)
     r.add_route("POST", "/api/users", h_users)
     r.add_get("/api/devices", h_devices)

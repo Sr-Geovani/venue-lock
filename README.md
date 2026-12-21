@@ -75,6 +75,20 @@ Em Ajustes → Manutenção de cada trava:
 Atualizações vão comprimidas (gzip) e pausam sozinhas se 2 ou mais travas falharem na mesma versão
 (Conta → Firmware → Retomar para todos).
 
+## Chaves das travas e secret da conta (firmware 2.7.0+)
+
+- Cada trava recebe uma **chave própria**, aleatória, entregue cifrada pelo canal já autenticado
+  (Ajustes → Segurança mostra "Chave própria nº N"). Ela fica numa área da EEPROM que o reset de
+  fábrica não apaga.
+- Depois disso o **secret da conta** só serve para cadastrar travas novas. Trocá-lo (Conta → Zona de
+  perigo) não desliga as travas com chave própria; as que ainda não migraram seguem com o secret
+  antigo por 30 dias. O `install.sh` recompila o firmware com o secret novo.
+- Quem tiver o secret antigo não consegue se passar pelo servidor nem por uma trava com chave própria.
+- As chaves também ficam em `data/keyring.jsonl` (só acréscimo): restaurar um backup antigo do banco
+  não deixa nenhuma trava de fora. **Guarde a pasta `data/` inteira no backup.**
+- Trava regravada por USB perde a chave própria e aparece como "Chave recusada": em Ajustes →
+  Segurança → "Trava regravada por USB" (pede a senha) ela é aceita por 24 h e ganha chave nova.
+
 ## Segurança da porta (hardware)
 
 Eletroímã energizado = trancado. Ligue no contato **NA** do relé, com **botão de saída NF** e

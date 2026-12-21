@@ -256,7 +256,7 @@ const EV={
   portal_bloq:["Portal bloqueado (senha errada)","!","bad"],pin_bloq:["Acesso local bloqueado (PIN errado)","!","bad"],wifi_config:["Wi-Fi alterado","📶","info"],created:["Cadastrado","＋","info"],
   wifi_ok:["Wi-Fi trocado pelo painel","📶","ok"],wifi_falha:["Falha ao trocar Wi-Fi (voltou para a rede anterior)","📶","bad"],factory:["Reset de fábrica","⟲","bad"],pico:["Reiniciou logo após acionar (possível pico do ímã)","⚡","bad"],loop:["Reiniciando em looping","🔁","bad"],
   wifi_caiu:["Wi-Fi caiu e voltou","📶","warn"],sinal_fraco:["Sinal de Wi-Fi fraco","📶","bad"],wifi_instavel:["Wi-Fi instável","📶","bad"],
-  tensao:["Fonte com tensão baixa","🔋","bad"],secret_trocado:["Secret da conta trocado","🔐","bad"],ota_pausada:["Atualização pausada","⏸","bad"]};
+  tensao:["Fonte com tensão baixa","🔋","bad"],secret_trocado:["Secret da conta trocado","🔐","bad"],chave_trocada:["Chave própria da trava","🔑","ok"],chave_recusada:["Chave recusada","⛔","bad"],ota_pausada:["Atualização pausada","⏸","bad"]};
 function evInfo(e){const b=EV[e.kind]||[e.kind,"•","mut"];let tone=b[2],detail=e.detail||"";
   if(/^recusado|sem confirmação|falha/i.test(detail)){tone="bad"}
   if(detail==="ok")detail="";
@@ -348,6 +348,25 @@ function devRow(d){const[s,,dc]=stateOf(d);
     d.egress_ok?null:el("span",{class:"pill p-warn",title:"Saída livre por hardware não confirmada"},"saída"),
     el("span",{class:"chev"},"›"))}
 
+// Pede a senha da conta numa linha (sem prompt do navegador, que mostra a senha em texto puro)
+function pwAction(host,label,run){
+  const pw=el("input",{type:"password",placeholder:"Sua senha do app",autocomplete:"current-password"});
+  const go=el("button",{type:"button",class:"acc"},label);
+  go.onclick=async()=>{go.disabled=true;try{await run(pw.value);host.replaceChildren()}catch(e){toast(e.message);go.disabled=false}};
+  host.replaceChildren(pw,el("div",{class:"row",style:"margin-top:6px"},go,el("button",{type:"button",onclick:()=>host.replaceChildren()},"Cancelar")));pw.focus()}
+function keySection(d){
+  const box=el("div",{style:"margin-top:8px"});
+  const st=d.key_own?`🔑 Chave própria nº ${d.key_gen}`+(d.key_at?` desde ${new Date(d.key_at*1000).toLocaleDateString("pt-BR")}`:"")+". O secret da conta não controla esta trava: trocar o secret não a desliga."
+    :fwAtLeast(d,2,7,0)?"🔑 Chave de fábrica: ganha chave própria na próxima conexão.":"🔑 Chave de fábrica (do secret da conta). Ao atualizar para 2.7.0 ela ganha chave própria sozinha.";
+  const fok=d.factory_ok_until&&d.factory_ok_until>Date.now()/1000;
+  return el("div",{style:"margin-top:14px"},el("div",{class:"section-title"},"Segurança"),
+    el("div",{class:"small "+(d.key_own?"mut":""),style:"line-height:1.45"},st),
+    fok?el("div",{class:"small",style:"color:var(--warn);margin-top:4px"},`Aceitando a chave de fábrica até ${new Date(d.factory_ok_until*1000).toLocaleString("pt-BR")}`):null,
+    el("div",{class:"actions",style:"grid-template-columns:1fr 1fr"},
+      el("button",{type:"button",disabled:!d.online||!fwAtLeast(d,2,7,0),onclick:()=>pwAction(box,"Trocar chave",async pw=>{await api("POST",`/api/devices/${d.id}/rekey`,{password:pw});toast("Chave nova ativa nesta trava")})},"Trocar chave"),
+      el("button",{type:"button",onclick:()=>pwAction(box,"Aceitar por 24 h",async pw=>{await api("POST",`/api/devices/${d.id}/factory-key`,{password:pw});toast("Chave de fábrica aceita por 24 h")})},"Trava regravada por USB")),
+    el("div",{class:"small mut",style:"margin-top:4px"},"\"Trava regravada por USB\": use só se você regravou esta trava e ela aparece como \"Chave recusada\". Libera a chave de fábrica por 24 h; ao conectar ela ganha chave nova."),
+    box)}
 function secretCard(){
   const n=ME.esp_count||0;
   const reveal=el("div",{style:"margin-top:10px"});
@@ -369,27 +388,38 @@ function secretCard(){
   const reason=el("textarea",{rows:3,maxlength:300,placeholder:"Ex.: o secret foi enviado por engano num grupo de WhatsApp em 21/12"});
   const phrase=el("input",{autocapitalize:"characters",autocomplete:"off",spellcheck:false});
   const pw2=el("input",{type:"password",placeholder:"Sua senha do app",autocomplete:"current-password"});
-  const btn=el("button",{type:"button",class:"bad full",disabled:true,style:"margin-top:10px"},`Trocar o secret e desligar ${n} ESP(s)`);
+  const own=ME.esp_own_key||0,wait=n-own;
+  const cut=el("input",{type:"checkbox"});
+  const btn=el("button",{type:"button",class:"bad full",disabled:true,style:"margin-top:10px"},"Trocar o secret");
+  cut.onchange=()=>{btn.textContent=cut.checked&&wait?`Trocar o secret e desligar ${wait} trava(s) AGORA`:"Trocar o secret"};
   const chk=()=>{btn.disabled=!(reason.value.trim().length>=15&&phrase.value.trim().toUpperCase()===PHRASE&&pw2.value)};
   [reason,phrase,pw2].forEach(x=>x.addEventListener("input",chk));
-  btn.onclick=async()=>{if(!confirm(`ÚLTIMA CONFIRMAÇÃO\n\n${n} ESP(s) vão parar de conectar AGORA e só voltam regravados por USB, um por um, no local.\n\nTrocar o secret?`))return;
-    btn.disabled=true;try{const r=await api("POST","/api/me/secret",{password:pw2.value,reason:reason.value,confirm:phrase.value});
-      ME.secret_hint=r.secret_hint;toast(`Secret trocado. ${r.esp_count} ESP(s) desconectados: regrave por USB.`);render()}catch(e){toast(e.message);chk()}};
+  btn.onclick=async()=>{const msg=cut.checked&&wait?`ÚLTIMA CONFIRMAÇÃO\n\n${wait} trava(s) sem chave própria vão parar AGORA e só voltam regravadas por USB.\n\nTrocar o secret?`
+      :`ÚLTIMA CONFIRMAÇÃO\n\n${own} trava(s) com chave própria não são afetadas.`+(wait?` ${wait} seguem com o secret antigo por 30 dias e migram ao conectar/atualizar.`:"")+"\n\nTrocar o secret?";
+    if(!confirm(msg))return;
+    btn.disabled=true;try{const r=await api("POST","/api/me/secret",{password:pw2.value,reason:reason.value,confirm:phrase.value,cut_now:cut.checked});
+      ME.secret_hint=r.secret_hint;toast("Secret trocado. "+r.effect);ME=await api("GET","/api/me");render()}catch(e){toast(e.message);chk()}};
   return el("div",{class:"card"},el("b",{},"🔐 Secret do ESP"),
     el("p",{class:"small mut"},"Senha que cada ESP usa para provar que é seu. Fica gravada dentro do firmware de todas as travas."),
     el("code",{},ME.secret_hint||"—"),
+    el("div",{class:"small",style:"margin-top:6px;color:var(--"+((ME.esp_own_key||0)<n?"warn":"mut")+")"},`🔑 ${ME.esp_own_key||0} de ${n} trava(s) com chave própria`+((ME.esp_own_key||0)<n?" · as demais migram ao atualizar para 2.7.0":" · todas protegidas")),
+    ME.secret_prev_until?el("div",{class:"small",style:"margin-top:4px;color:var(--warn)"},`Secret anterior aceito para travas sem chave própria até ${new Date(ME.secret_prev_until*1000).toLocaleDateString("pt-BR")}`):null,
+    (()=>{const h=el("div",{});return el("div",{},el("button",{type:"button",style:"margin-top:8px",onclick:()=>pwAction(h,"Trocar todas",async pw=>{const r=await api("POST","/api/me/rekey-all",{password:pw});toast(`${r.done} trava(s) com chave nova`+(r.skipped.length?` · fora: ${r.skipped.join(", ")}`:""))})},"Trocar as chaves de todas as travas"),h)})(),
     el("div",{class:"row",style:"margin-top:10px"},el("button",{type:"button",onclick:showReveal},"Ver e copiar")),
     reveal,
     el("details",{style:"margin-top:16px;border:1px solid var(--bad);border-radius:12px;padding:10px 12px"},
       el("summary",{style:"color:var(--bad);font-weight:600"},"⚠ Zona de perigo: trocar o secret"),
       el("div",{class:"small",style:"margin:10px 0;line-height:1.5"},
         el("b",{style:"color:var(--bad)"},"NÃO MEXA AQUI sem necessidade."),
-        el("p",{},`Trocar o secret desliga na hora TODAS as ${n} trava(s) desta conta. Elas não aceitam mais comandos, não atualizam pelo ar e não voltam sozinhas: cada ESP precisa ser regravado por USB, no local, um por um.`),
+        el("p",{},`Situação: ${own} de ${n} trava(s) já têm chave própria e NÃO são afetadas pela troca.`+(wait?` ${wait} ainda usam a chave de fábrica (firmware antigo).`:"")),
+        el("p",{},"Trocando: as travas com chave própria seguem normais. As sem chave própria continuam com o secret antigo por 30 dias e migram sozinhas ao conectar com o firmware 2.7.0; a que não conectar nesse prazo precisa de USB. Travas gravadas por USB depois da troca já saem com o secret novo (o servidor recompila no próximo install.sh)."),
         el("p",{},"Só troque se o secret vazou (alguém de fora viu ou recebeu). Esquecer, trocar de celular ou trocar de funcionário NÃO são motivos."),
         el("p",{},"A troca fica registrada com seu usuário e o motivo em todas as travas, e os administradores são avisados no Telegram.")),
       el("label",{class:"f"},"Motivo (mínimo 15 caracteres)"),reason,
       el("label",{class:"f"},`Digite ${PHRASE}`),phrase,
-      el("label",{class:"f"},"Sua senha"),pw2,btn));
+      el("label",{class:"f"},"Sua senha"),pw2,
+      wait?el("label",{class:"check",style:"margin-top:10px;color:var(--bad)"},cut,`Corte imediato: as ${wait} trava(s) sem chave própria param AGORA (só se houver ataque em andamento)`):null,
+      btn));
 }
 function acct(){
   const pw=el("form",{class:"card"},el("b",{},"Alterar senha"),el("label",{class:"f"},"Senha atual"),el("input",{name:"old",type:"password",required:true}),
@@ -645,6 +675,7 @@ function settingsView(d){
       `Memória livre ${(d.heap/1024).toFixed(1)} KB · menor desde que ligou ${((d.heap_min||d.heap)/1024).toFixed(1)} KB`+(d.maxblk?` · maior bloco ${(d.maxblk/1024).toFixed(1)} KB`:"")+(d.uptime?` · ligado há ${dur(d.uptime)}`:"")):null,
     blackBox(d),
     el("div",{id:"consoleHost"}),
+    keySection(d),
     el("button",{type:"button",class:"bad full",style:"margin-top:18px",disabled:!d.online,onclick:()=>factoryReset(d)},"Reset de fábrica (apaga Wi-Fi e ajustes do ESP)"),
     el("button",{type:"button",class:"bad full",style:"margin-top:8px",onclick:async()=>{if(!confirm(`Remover "${d.name}" do painel? Ele volta a aparecer se reconectar.`))return;try{await api("DELETE","/api/devices/"+d.id);closeSheet()}catch(e){toast(e.message)}}},"Remover dispositivo"));
   f.addEventListener("invalid",e=>{const m=$("#saveMsg");if(m){m.style.color="var(--bad)";m.textContent="Confira o campo "+({name:"Nome",release_s:"Tempo de liberação (1 a 60 s)",grace_s:"Tempo sem servidor (mínimo 10 s)",pin:"PIN (8 a 16 letras/números)"}[e.target.name]||e.target.name)}},true);
