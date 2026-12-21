@@ -197,7 +197,7 @@ const EV={
   ota_enviado:["Atualização enviada","⇣","info"],ota_ok:["Firmware atualizado","✓","ok"],ota_falha:["Falha na atualização","!","bad"],bloqueado:["Bloqueada (aberturas recusadas)","🚫","bad"],desbloqueado:["Desbloqueada","✓","ok"],recusado_blq:["Abertura recusada: bloqueada","🚫","bad"],
   reboot:["Reinício solicitado","↻","mut"],portal:["Portal de configuração aberto","⚙","warn"],portal_login:["Login no portal do dispositivo","🔑","mut"],
   portal_bloq:["Portal bloqueado (senha errada)","!","bad"],pin_bloq:["Acesso local bloqueado (PIN errado)","!","bad"],wifi_config:["Wi-Fi alterado","📶","info"],created:["Cadastrado","＋","info"],
-  wifi_ok:["Wi-Fi trocado pelo painel","📶","ok"],wifi_falha:["Falha ao trocar Wi-Fi (voltou para a rede anterior)","📶","bad"],factory:["Reset de fábrica","⟲","bad"]};
+  wifi_ok:["Wi-Fi trocado pelo painel","📶","ok"],wifi_falha:["Falha ao trocar Wi-Fi (voltou para a rede anterior)","📶","bad"],factory:["Reset de fábrica","⟲","bad"],pico:["Reiniciou logo após acionar (possível pico do ímã)","⚡","bad"]};
 function evInfo(e){const b=EV[e.kind]||[e.kind,"•","mut"];let tone=b[2],detail=e.detail||"";
   if(/^recusado|sem confirmação|falha/i.test(detail)){tone="bad"}
   if(detail==="ok")detail="";

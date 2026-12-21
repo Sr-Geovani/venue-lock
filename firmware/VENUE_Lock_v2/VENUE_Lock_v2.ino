@@ -29,7 +29,7 @@ extern "C" {
 #include <user_interface.h>
 }
 
-#define FW_VERSION      "2.6.4"     // mude a cada nova versão antes de exportar o .bin
+#define FW_VERSION      "2.6.5"     // mude a cada nova versão antes de exportar o .bin
 
 // ============================ CONFIGURAÇÃO FIXA ==============================
 // Gravada no firmware: o instalador NÃO vê nem altera. No portal do ESP só
@@ -1063,6 +1063,12 @@ void startPortal(bool remote) {
   wsAuthed = false;
   WiFi.setAutoReconnect(false);
   WiFi.disconnect(false);  // para tentativas antigas: mantém o AP estável
+  if (apFallback) {        // derruba a rede de emergência (com PIN) antes de abrir a de configuração
+    dns.stop();
+    WiFi.softAPdisconnect(true);
+    apFallback = false;
+    delay(300);            // dá tempo do celular perceber que a rede antiga sumiu
+  }
   WiFi.mode(WIFI_STA);
   buildScanCache(WiFi.scanNetworks(false, false));  // busca agora, antes do AP existir
   WiFi.mode(WIFI_AP_STA);

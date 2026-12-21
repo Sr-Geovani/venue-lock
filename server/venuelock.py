@@ -43,7 +43,7 @@ except ImportError:
     sys.stderr.write("aiohttp não instalado: pip install 'aiohttp>=3.9'\n")
     sys.exit(2)
 
-VERSION = "3.1.2"
+VERSION = "3.1.3"
 LOG = logging.getLogger("venuelock")
 
 USER_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
@@ -1131,7 +1131,7 @@ async def h_device_ota(request: web.Request) -> web.Response:
 # Categorias do log (filtro do app)
 EVENT_CATS = {
     "acesso": ("release", "relock", "lock", "unlock", "ignorado"),
-    "conexao": ("online", "offline", "srv_off", "queda_libera", "queda_fim", "ap_emerg", "boot", "wifi_ok", "wifi_falha"),
+    "conexao": ("online", "offline", "srv_off", "queda_libera", "queda_fim", "ap_emerg", "boot", "pico", "wifi_ok", "wifi_falha"),
 }
 
 
@@ -1211,6 +1211,8 @@ async def handle_esp_msg(app: web.Application, c: DevConn, m: dict) -> None:
         ago = max(0, min(int(m.get("ago", 0)), 30 * 86400 * 1000))
         st.event(c.did, str(m.get("k", "?"))[:24], f"esp:{str(m.get('src', '?'))[:16]}",
                  str(m.get("d", ""))[:120] or None, ts=time.time() - ago / 1000)
+        if m.get("k") == "boot":
+            check_spike(st, c.did, str(m.get("d", "")), time.time() - ago / 1000)
         if m.get("k") == "ota_falha" and "sem espaco" in str(m.get("d", "")):
             # Memória gravada com FS:64KB: OTA nunca vai caber. Para de tentar (cada tentativa desconecta).
             st.update_device(c.did, auto_update=0)
@@ -1226,6 +1228,20 @@ async def handle_esp_msg(app: web.Application, c: DevConn, m: dict) -> None:
             if isinstance(m.get(key), int):
                 f[col] = m[key]
         st.update_device(c.did, **f)
+
+
+def check_spike(st: Store, did: int, reason: str, bts: float) -> None:
+    """Reinício logo depois de liberar/trancar: sinal típico do pico do eletroímã (sem diodo,
+    fonte fraca ou compartilhada). Reinício pedido (OTA, Reiniciar, portal) não conta."""
+    if not reason or reason.startswith(("Software/System restart", "Deep-Sleep")):
+        return
+    acc = st.one("SELECT ts, kind FROM events WHERE device_id=? AND kind IN ('release','relock','lock','unlock') "
+                 "AND ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT 1", (did, bts - 45, bts + 1))
+    if acc:
+        st.event(did, "pico", "servidor",
+                 f"reiniciou {max(0, int(bts - acc['ts']))} s depois de "
+                 f"{'liberar' if acc['kind'] in ('release', 'unlock') else 'trancar'} ({reason[:40]}). "
+                 "Possível pico do eletroímã: instale diodo 1N4007 no ímã ou confira a fonte", ts=bts + 0.001)
 
 
 def apply_local_cfg(st: Store, did: int, lcfg: dict) -> dict:
@@ -1579,7 +1595,10 @@ async def alert_tick(app: web.Application) -> None:
                          f"Origem: {html_esc(e['source'])}.")
         elif e["kind"] == "ota_falha":
             await notify(app, d, "ota_fail", f"⚠️ Atualização falhou em <b>{html_esc(d['name'])}</b>: {html_esc(det)}")
-        elif e["kind"] == "boot" and det and not any(det.startswith(b) for b in NORMAL_BOOTS):
+        elif e["kind"] == "pico":
+            await notify(app, d, "reboot", f"⚡ <b>{html_esc(d['name'])}</b> {html_esc(det[:200])}")
+        elif e["kind"] == "boot" and det and not any(det.startswith(b) for b in NORMAL_BOOTS) \
+                and not st.one("SELECT 1 FROM events WHERE device_id=? AND kind='pico' AND id>?", (d["id"], e["id"])):
             await notify(app, d, "reboot", f"⚠️ <b>{html_esc(d['name'])}</b> reiniciou sozinho: {html_esc(det[:120])}")
     if rows:
         st.set_meta("alert_last_event", str(rows[-1]["id"]))
