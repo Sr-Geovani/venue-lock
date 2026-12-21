@@ -43,7 +43,7 @@ except ImportError:
     sys.stderr.write("aiohttp não instalado: pip install 'aiohttp>=3.9'\n")
     sys.exit(2)
 
-VERSION = "3.0.2"
+VERSION = "3.0.3"
 LOG = logging.getLogger("venuelock")
 
 USER_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
@@ -54,6 +54,7 @@ FW_TAG_RE = re.compile(rb"VLFW:([0-9A-Za-z._-]{1,20}):END")
 OTA_RETRY_S = 3600
 MAX_FW_BYTES = 1024 * 1024
 ACTIONS = ("release", "lock", "unlock", "reboot", "portal")
+PORTAL_IDLE_S = 300  # igual ao PORTAL_IDLE_MS do firmware
 POLICIES = ("release", "hold")
 SESSION_TTL = 30 * 86400
 CMD_TIMEOUT = 6.0
@@ -360,6 +361,7 @@ class Hub:
     def __init__(self) -> None:
         self.conns: dict[int, DevConn] = {}
         self.uis: dict[web.WebSocketResponse, dict] = {}
+        self.portal: dict[int, float] = {}  # configuração aberta pelo app: id -> quando fecha sozinha
 
     def view(self, d: dict) -> dict:
         v = {k: d[k] for k in ("id", "uuid", "name", "policy", "grace_s", "release_ms", "pin", "egress_ok",
@@ -373,6 +375,8 @@ class Hub:
         v["online_since"] = c.since if c else None
         v["relay"] = c.live.get("relay") if c else None
         v["free"] = c.live.get("free") if c else None
+        pu = self.portal.get(d["id"])
+        v["portal_until"] = pu if pu and not c and pu > time.time() else None
         return v
 
     async def push(self, store: Store, did: int) -> None:
@@ -723,6 +727,10 @@ async def h_cmd(request: web.Request) -> web.Response:
         raise fail(web.HTTPGatewayTimeout, "dispositivo não confirmou o comando")
     if err == "bloqueado":
         raise fail(web.HTTPConflict, "porta bloqueada: desbloqueie para abrir")
+    if not err and a == "portal":
+        # ESP fecha a configuração sozinho após PORTAL_IDLE_S sem uso (+ ~5 s para subir o Wi-Fi)
+        request.app[HUB].portal[d["id"]] = time.time() + PORTAL_IDLE_S + 5
+        await request.app[HUB].push(request.app[STORE], d["id"])
     if err == "acao_invalida" and a == "portal":
         raise fail(web.HTTPConflict, "este dispositivo precisa do firmware 2.5.2 ou mais novo (Atualizar fw)")
     if err:
@@ -1170,6 +1178,7 @@ async def ws_esp(request: web.Request) -> web.WebSocketResponse:
     c = DevConn(ws, did, dkey, cn)
     old = hub.conns.get(did)
     hub.conns[did] = c
+    hub.portal.pop(did, None)  # voltou: a configuração terminou
     if old:
         await old.ws.close(code=4000, message=b"substituido")
     await ws.send_json({"t": "ok", "m": hmac_hex(dkey, f"srv|{cn}|{n}"), "now": int(time.time())})

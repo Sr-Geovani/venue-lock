@@ -203,7 +203,13 @@ function evInfo(e){const b=EV[e.kind]||[e.kind,"•","mut"];let tone=b[2],detail
   detail=detail.replace(/^ok \[(.*)\]$/,"$1").replace(/code=1006/,"conexão caiu").replace(/code=1000/,"encerrada").replace(/^ip [^ ]+ /,"");
   if(e.kind==="config"){try{const o=JSON.parse(detail);detail=Object.keys(o).map(k=>({name:"nome",egress_ok:"saída livre",auto_update:"atualização automática",open_value:"valor que libera",policy:"queda",grace_s:"tempo de queda",release_ms:"tempo de liberação",policy_hold:"queda"}[k]||k)).join(", ")}catch(x){}}
   return{title:b[0],icon:b[1],tone,detail:[srcName(e.source),detail].filter(Boolean).join(" · ")}}
-function stateOf(d){if(!d.online)return["Offline","p-bad","d-bad"];if(d.blocked)return["Bloqueado","p-bad","d-ok"];if(d.free)return["Livre · queda","p-warn","d-warn"];if(d.relay)return["Trancado","p-ok","d-ok"];return d.armed?["Liberando","p-info","d-warn"]:["Destrancado","p-warn","d-warn"]}
+function portalLeft(d){return d.portal_until?Math.max(0,Math.round(d.portal_until-Date.now()/1000)):0}
+function mmss(l){return Math.floor(l/60)+":"+String(l%60).padStart(2,"0")}
+function cdText(l){return l?"⏱ Configuração aberta no local · fecha sozinha em "+mmss(l)+" se ninguém usar":"Configuração encerrando: o ponto volta online em instantes"}
+function inPortal(d){return !!d.portal_until&&!d.online&&Date.now()/1000<d.portal_until+120}
+function portalBanner(d){return inPortal(d)?el("div",{class:"banner b-warn cd","data-until":d.portal_until},cdText(portalLeft(d))):null}
+setInterval(()=>{document.querySelectorAll(".cd").forEach(e=>{e.textContent=cdText(Math.max(0,Math.round(+e.dataset.until-Date.now()/1000)))})},1000);
+function stateOf(d){if(inPortal(d))return["Em configuração","p-warn","d-warn"];if(!d.online)return["Offline","p-bad","d-bad"];if(d.blocked)return["Bloqueado","p-bad","d-ok"];if(d.free)return["Livre · queda","p-warn","d-warn"];if(d.relay)return["Trancado","p-ok","d-ok"];return d.armed?["Liberando","p-info","d-warn"]:["Destrancado","p-warn","d-warn"]}
 function signal(r){if(!r)return"—";return r>-60?"Ótimo":r>-70?"Bom":r>-80?"Fraco":"Ruim"}
 
 /* ---------- ações ---------- */
@@ -266,7 +272,8 @@ function homeCard(d){const[s,pc]=stateOf(d);
     el("div",{class:"actions",style:"grid-template-columns:"+(MGR()?"1fr 1fr":"1fr")},
       el("button",{onclick:()=>openDevice(d.id,"log")},"Registros"),
       MGR()?el("button",{onclick:()=>openDevice(d.id,"ajustes")},"Ajustes"):null),
-    d.online?null:el("div",{class:"banner b-info"},"Sem internet no local? Na mesma rede Wi-Fi da porta abra o controle direto (PIN "+d.pin+"):",localLinks(d)))}
+    portalBanner(d),
+    d.online||inPortal(d)?null:el("div",{class:"banner b-info"},"Sem internet no local? Na mesma rede Wi-Fi da porta abra o controle direto (PIN "+d.pin+"):",localLinks(d)))}
 
 function devRow(d){const[s,,dc]=stateOf(d);
   return el("div",{class:"item",onclick:()=>openDevice(d.id,"log")},el("span",{class:"dot "+dc}),
@@ -467,7 +474,7 @@ function drawDevice(){const d=DEV.get(SHEET.id);if(!d)return closeSheet();const[
   if(!MGR())SHEET.tab="log";
   const tabs=MGR()?chips([["log","Registros"],["ajustes","Ajustes"],["integracao","Integração"]],SHEET.tab,k=>{SHEET.tab=k;drawDevice()},"tabs2"):null;
   const body=SHEET.tab==="log"?logView(d):SHEET.tab==="ajustes"?settingsView(d):integrationView(d);
-  openSheet(d.name,`${s} · ${d.uuid}`,tabs,body)}
+  openSheet(d.name,`${s} · ${d.uuid}`,tabs,el("div",{},el("div",{id:"pbx"},portalBanner(d)),body))}
 
 function logView(d){
   const box=el("div",{}),list=el("div",{}),more=el("button",{class:"full hidden",style:"margin-top:12px"},"Carregar mais");
@@ -556,7 +563,7 @@ function connectWS(){clearTimeout(wsT);if(ws){ws.onclose=null;ws.close()}
   ws.onopen=()=>setLive(true);
   ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.type==="snapshot"){DEV.clear();m.devices.forEach(d=>DEV.set(d.id,d))}else if(m.type==="device")DEV.set(m.device.id,m.device);else if(m.type==="removed")DEV.delete(m.id);
     saveOffline();if(TAB==="home"||TAB==="devs")render();
-    if(SHEET&&SHEET.type==="dev"&&m.type==="device"&&m.device.id===SHEET.id){const[s]=stateOf(m.device);$("#shS").textContent=`${s} · ${m.device.uuid}`}};
+    if(SHEET&&SHEET.type==="dev"&&m.type==="device"&&m.device.id===SHEET.id){const[s]=stateOf(m.device);$("#shS").textContent=`${s} · ${m.device.uuid}`;const px=$("#pbx");if(px)px.replaceChildren(portalBanner(m.device))}};
   ws.onclose=()=>{setLive(false);if(TOK)wsT=setTimeout(connectWS,3000)}}
 async function load(){const r=await api("GET","/api/devices");DEV.clear();r.devices.forEach(d=>DEV.set(d.id,d));saveOffline();render()}
 async function start(){if(!TOK){$("#vLogin").classList.remove("hidden");$("#vApp").classList.add("hidden");return}

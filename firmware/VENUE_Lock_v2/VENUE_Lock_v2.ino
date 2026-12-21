@@ -29,7 +29,7 @@ extern "C" {
 #include <user_interface.h>
 }
 
-#define FW_VERSION      "2.5.2"     // mude a cada nova versão antes de exportar o .bin
+#define FW_VERSION      "2.5.3"     // mude a cada nova versão antes de exportar o .bin
 
 // ============================ CONFIGURAÇÃO FIXA ==============================
 // Gravada no firmware: o instalador NÃO vê nem altera. No portal do ESP só
@@ -640,7 +640,7 @@ button{font-weight:600}.a{background:#1d3a35;color:#4fd1b5}.d{background:#3a1f22
 .net{display:flex;justify-content:space-between;text-align:left}.row{display:flex;justify-content:space-between;align-items:center}
 .sm{width:auto;padding:8px 12px;margin:0}label{display:block;margin-top:10px;color:#8b94a5;font-size:13px}
 .ck{display:flex;gap:8px;align-items:center}.ck input{width:auto;margin:0}</style></head><body>
-<h1>VENUE Lock</h1><div class="m" id="sub">carregando…</div>
+<h1>VENUE Lock</h1><div class="m" id="sub">carregando…</div><div class="m" id="cd" style="margin-top:4px"></div>
 <div id="vWifi" class="c"><div class="row"><b>Escolha a rede Wi-Fi</b><button class="sm" onclick="scan(1)">Atualizar</button></div>
 <div id="nets" class="m">Procurando redes…</div><button onclick="pick('',1,1)">Rede oculta / digitar nome</button>
 <div class="m" style="margin-top:8px">Só aparecem redes 2,4 GHz (o ESP não usa 5 GHz).</div></div>
@@ -666,16 +666,17 @@ button{font-weight:600}.a{background:#1d3a35;color:#4fd1b5}.d{background:#3a1f22
 <div class="c"><button onclick="adv()">Configurações avançadas</button><button onclick="INFO.emerg?location.href='/':post('/p/exit',{}).then(()=>bye('Saindo sem alterar. O ESP volta ao normal.'))">Sair sem alterar</button></div>
 <div id="msg" class="m"></div>
 <script>
-const $=i=>document.getElementById(i);let INFO={},NETS=[];
+const $=i=>document.getElementById(i);let INFO={},NETS=[],DL=0;
+setInterval(()=>{if(!DL)return;const l=Math.max(0,Math.round((DL-Date.now())/1000));$('cd').className=l>60?'m':'e';$('cd').textContent=l?'⏱ Fecha sozinho em '+Math.floor(l/60)+':'+String(l%60).padStart(2,'0')+' sem uso (cada toque reinicia a contagem)':'Tempo esgotado: o ESP voltou para a rede salva. Abra de novo pelo app ou segurando o botão 5 s.'},1000);
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
-async function j(u,o){const r=await fetch(u,o);let d={};try{d=await r.json()}catch(e){}if(!r.ok)throw new Error(d.e||('Erro '+r.status));return d}
+async function j(u,o){const r=await fetch(u,o);if(INFO.idle)DL=Date.now()+INFO.idle*1000;let d={};try{d=await r.json()}catch(e){}if(!r.ok)throw new Error(d.e||('Erro '+r.status));return d}
 function post(u,d){return j(u,{method:'POST',body:new URLSearchParams(d)})}
 function show(v){['vWifi','vPass','vSave','vLogin','vAdv'].forEach(x=>$(x).classList.toggle('h',x!==v));msg('')}
 function msg(t,bad){$('msg').textContent=t;$('msg').className=bad?'e':'ok'}
 function bye(t){document.body.innerHTML='<h1>VENUE Lock</h1><p>'+t+'</p><p class="m">Pode fechar esta página.</p>'}
 function bars(r){return r>-60?'▂▄▆█':r>-70?'▂▄▆':r>-80?'▂▄':'▂'}
 let AFTER='adv';
-async function info(){try{INFO=await j('/p/info');$('sub').textContent='fw '+INFO.fw+' · '+INFO.uuid+(INFO.ssid?' · rede atual: '+INFO.ssid:' · primeira instalação');$('uuid').value=INFO.uuid}catch(e){$('sub').textContent='sem resposta do ESP'}}
+async function info(){try{INFO=await j('/p/info');if(INFO.idle)DL=Date.now()+INFO.idle*1000;$('sub').textContent='fw '+INFO.fw+' · '+INFO.uuid+(INFO.ssid?' · rede atual: '+INFO.ssid:' · primeira instalação');$('uuid').value=INFO.uuid}catch(e){$('sub').textContent='sem resposta do ESP'}}
 async function scan(force){$('nets').textContent='Procurando redes…';for(let i=0;i<25;i++){let d={};try{d=await j('/p/scan'+(force&&!i?'?r=1':''))}catch(e){}
  if(d.nets){NETS=d.nets;render();return}await wait(800)}$('nets').textContent='Não foi possível listar as redes. Toque em Atualizar.'}
 function render(){const b=$('nets');b.innerHTML='';if(!NETS.length){b.textContent='Nenhuma rede 2,4 GHz encontrada.';return}
@@ -744,6 +745,7 @@ void pInfo() {
   JsonDocument d;
   d["fw"] = FW_VERSION; d["chip"] = String(ESP.getChipId(), HEX); d["uuid"] = cfg.uuid;
   d["ssid"] = cfg.ssid; d["first"] = firstSetup; d["admin"] = portalAuthed(); d["emerg"] = !portalMode;
+  d["idle"] = (portalMode && provisioned()) ? PORTAL_IDLE_MS / 1000 : 0;  // contagem regressiva na página
   jsonReply(200, d);
 }
 
