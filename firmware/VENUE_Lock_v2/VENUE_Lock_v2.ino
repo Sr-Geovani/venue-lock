@@ -31,7 +31,7 @@ extern "C" {
 #include <user_interface.h>
 }
 
-#define FW_VERSION      "2.6.8"     // mude a cada nova versão antes de exportar o .bin
+#define FW_VERSION      "2.6.9"     // mude a cada nova versão antes de exportar o .bin
 
 // ============================ CONFIGURAÇÃO FIXA ==============================
 // Gravada no firmware: o instalador NÃO vê nem altera. No portal do ESP só
@@ -141,6 +141,7 @@ uint32_t wsRetryMs = 5000;
 uint8_t localFails = 0;
 bool wsAuthed = false;
 uint32_t lastQ = 0, lastLinkMs = 0, lastPingMs = 0;
+uint32_t otaGraceUntil = 0;  // depois de uma tentativa de atualização: 60 s extras antes de liberar por queda
 bool offlineFree = false, localLockOverride = false;
 bool pulseActive = false;
 uint32_t pulseStart = 0;
@@ -1412,7 +1413,8 @@ void offlineTick() {
     }
     return;
   }
-  if (!offlineFree && !localLockOverride && !effectivePolicyHold() && cfg.armed &&
+  if (otaGraceUntil && (int32_t)(now - otaGraceUntil) >= 0) otaGraceUntil = 0;
+  if (!offlineFree && !localLockOverride && !effectivePolicyHold() && cfg.armed && !otaGraceUntil &&
       now - lastLinkMs >= (uint32_t)cfg.graceS * 1000UL) {
     offlineFree = true;
     char d[24]; snprintf(d, sizeof(d), "%us sem servidor", cfg.graceS);
@@ -1457,19 +1459,56 @@ bool doOta(String& err) {
   http.setTimeout(20000);
   // Download autenticado: o servidor só entrega o .bin a um ESP com o secret correto
   String q = otaPath + "?u=" + cfg.user + "&d=" + cfg.uuid + "&t=" + hmacHex(dkey, 32, String("fw|") + otaVer);
-  if (!http.begin(*client, String(cfg.host), cfg.port, q, tls)) { err = "begin"; return false; }
-  int code = http.GET();
-  if (code != HTTP_CODE_OK) { err = "http " + String(code); http.end(); return false; }
-  int len = http.getSize();
-  if (len <= 0 || (uint32_t)len > ESP.getFreeSketchSpace()) {
-    err = "sem espaco " + String(len) + "/" + String(ESP.getFreeSketchSpace());
-    http.end(); return false;
+  size_t total = 0, done = 0;
+  uint8_t buf[512];
+  // Wi-Fi fraco: se o download parar, reconecta e continua de onde parou (Range), até 6 tentativas
+  for (uint8_t attempt = 0; attempt < 6 && (total == 0 || done < total); attempt++) {
+    if (attempt) {
+      http.end(); client->stop();
+      LOGF("[ota] retomando em %u/%u bytes (tentativa %u)", (unsigned)done, (unsigned)total, attempt + 1);
+      delay(3000);
+      if (WiFi.status() != WL_CONNECTED) { delay(5000); continue; }
+    }
+    if (!http.begin(*client, String(cfg.host), cfg.port, q, tls)) { err = "begin"; continue; }
+    if (done) http.addHeader("Range", "bytes=" + String(done) + "-");
+    int code = http.GET();
+    if (code != (done ? HTTP_CODE_PARTIAL_CONTENT : HTTP_CODE_OK)) {
+      err = "http " + String(code);
+      if (code > 0) break;  // resposta do servidor (404, 500...): não adianta repetir agora
+      continue;             // conexão caiu antes da resposta: tenta de novo
+    }
+    int len = http.getSize();
+    if (!total) {
+      if (len <= 0 || (uint32_t)len > ESP.getFreeSketchSpace()) {
+        err = "sem espaco " + String(len) + "/" + String(ESP.getFreeSketchSpace());
+        http.end(); return false;
+      }
+      if (!Update.begin(len)) { err = "update.begin " + String(Update.getError()); http.end(); return false; }
+      Update.setMD5(otaMd5.c_str());
+      total = len;
+    } else if (len != (int)(total - done)) {
+      err = "range " + String(len) + "/" + String(total - done); break;
+    }
+    WiFiClient* st = http.getStreamPtr();
+    uint32_t last = millis();
+    while (done < total) {
+      size_t av = st->available();
+      if (av) {
+        size_t n = st->readBytes(buf, av < sizeof(buf) ? av : sizeof(buf));
+        if (n && Update.write(buf, n) != n) {
+          err = "grava " + String(Update.getError()); http.end(); Update.end(); return false;
+        }
+        done += n; last = millis();
+      } else if (!st->connected() || millis() - last > 15000) {
+        break;  // conexão caiu ou parou de chegar dado: próxima tentativa continua daqui
+      } else {
+        delay(2);
+      }
+    }
+    if (done < total) err = "incompleto " + String(done) + "/" + String(total);
   }
-  if (!Update.begin(len)) { err = "update.begin " + String(Update.getError()); http.end(); return false; }
-  Update.setMD5(otaMd5.c_str());
-  size_t written = Update.writeStream(*http.getStreamPtr());
   http.end();
-  if (written != (size_t)len) { Update.end(); err = "incompleto " + String(written) + "/" + String(len); return false; }
+  if (!total || done < total) { if (total) Update.end(); return false; }
   if (!Update.end()) { err = "md5/fim " + String(Update.getError()); return false; }
   return true;
 }
@@ -1492,8 +1531,10 @@ void runOta() {
   LOGF("[ota] falhou: %s", err.c_str());
   String d = otaVer + " " + err;
   logEvent("ota_falha", "esp", d.c_str());  // sobe quando o WebSocket reconectar
-  // A desconexão foi provocada pela atualização: não conta como queda de internet
+  // A desconexão foi provocada pela atualização: não conta como queda de internet, e o
+  // servidor ganha 60 s a mais para reconectar antes de a porta liberar por queda
   lastLinkMs = millis();
+  otaGraceUntil = millis() + 60000; if (!otaGraceUntil) otaGraceUntil = 1;
 }
 
 // ------------------------------------------------------------------ setup / loop

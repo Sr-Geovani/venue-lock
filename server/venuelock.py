@@ -45,7 +45,7 @@ except ImportError:
     sys.stderr.write("aiohttp não instalado: pip install 'aiohttp>=3.9'\n")
     sys.exit(2)
 
-VERSION = "3.2.0"
+VERSION = "3.2.1"
 LOG = logging.getLogger("venuelock")
 
 USER_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
@@ -234,6 +234,14 @@ class Store:
         self._migrate()
 
     def _migrate(self) -> None:
+        self._migrate_cols()
+        if self.one("SELECT 1 FROM sqlite_master WHERE name='meta'") and not self.one(
+                "SELECT 1 FROM meta WHERE key='mig_gz_reset_321'"):
+            # 3.1.5 a 3.2.0 desligavam a comprimida quando o download caía (erro de rede, não de compressão)
+            self.x("UPDATE devices SET ota_nogz=0")
+            self.x("INSERT INTO meta(key,value) VALUES('mig_gz_reset_321','1')")
+
+    def _migrate_cols(self) -> None:
         cols = {r["name"] for r in self.q("PRAGMA table_info(devices)")}
         for col, ddl in DEVICE_MIGRATIONS:
             if col not in cols:
@@ -1338,6 +1346,8 @@ async def handle_esp_msg(app: web.Application, c: DevConn, m: dict) -> None:
             check_spike(st, c.did, str(m.get("d", "")), time.time() - ago / 1000)
         if m.get("k") == "ota_falha":
             ota_gz_failed(st, c.did, str(m.get("d", "")))
+            if any(k in str(m.get("d", "")) for k in ("incompleto", "begin", "http -")):
+                st.update_device(c.did, ota_at=time.time() - OTA_RETRY_S + 600)  # rede caiu: tenta de novo em 10 min
             ota_maybe_pause(st, str(m.get("d", "")).split(" ")[0])
         if m.get("k") == "ota_falha" and "sem espaco" in str(m.get("d", "")):
             # Memória gravada com FS:64KB: OTA nunca vai caber. Para de tentar (cada tentativa desconecta).
@@ -1410,7 +1420,8 @@ def ota_maybe_pause(st: Store, ver: str) -> None:
     if not fw or fw["stage"] != "todos":
         return
     bad = st.q("SELECT device_id, COUNT(*) n FROM events WHERE kind='ota_falha' AND detail LIKE ? AND ts>? "
-               "AND detail NOT LIKE '%sem espaco%' AND detail NOT LIKE '%heap%' GROUP BY device_id HAVING n>=2",
+               "AND detail NOT LIKE '%sem espaco%' AND detail NOT LIKE '%heap%' AND detail NOT LIKE '%incompleto%' "
+               "AND detail NOT LIKE '% begin%' AND detail NOT LIKE '%http -%' GROUP BY device_id HAVING n>=2",
                (ver + " %", fw["created_at"]))
     ok = st.one("SELECT COUNT(DISTINCT device_id) n FROM events WHERE kind='ota_ok' AND detail LIKE ? AND ts>?",
                 ("% -> " + ver + "%", fw["created_at"]))["n"]
@@ -1428,7 +1439,8 @@ def ota_gz_failed(st: Store, did: int, why: str, rebooted: bool = False) -> None
     d = st.device(did)
     if not d or not d["ota_gz"] or d["ota_nogz"]:
         return
-    if rebooted or any(k in why for k in ("update.begin", "md5/fim", "incompleto")):
+    # "incompleto"/"http"/"begin" são rede (o download caiu), não a compressão: só conta erro de gravação
+    if rebooted or any(k in why for k in ("update.begin", "md5/fim")):
         st.update_device(did, ota_nogz=1, ota_at=None)
         st.event(did, "config", "servidor", "atualização comprimida falhou neste dispositivo: "
                  "as próximas vão sem compressão")
