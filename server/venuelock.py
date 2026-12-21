@@ -43,7 +43,7 @@ except ImportError:
     sys.stderr.write("aiohttp não instalado: pip install 'aiohttp>=3.9'\n")
     sys.exit(2)
 
-VERSION = "3.0.3"
+VERSION = "3.0.4"
 LOG = logging.getLogger("venuelock")
 
 USER_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
@@ -826,6 +826,12 @@ async def h_blynk_update(request: web.Request) -> web.Response:
     opens = not params or any(v.strip().lower() in (d["open_value"], "true" if d["open_value"] == "1" else "false")
                               for _, v in params)
     if not opens:
+        # O sistema veio do Blynk: depois de abrir manda o "desligar" (valor oposto). Aqui quem tranca
+        # é o próprio ESP ao fim do tempo de liberação, então esse comando não muda nada: não polui o log.
+        close = "0" if d["open_value"] == "1" else "1"
+        if all(v.strip().lower() in (close, "true" if close == "1" else "false") for _, v in params):
+            LOG.debug("blynk-api update %s: desligar ignorado (%s)", d["uuid"], raw)
+            return web.Response(text="")
         request.app[STORE].event(d["id"], "ignorado", "sistema", f"{raw} (libera com valor {d['open_value']})")
         return web.Response(text="")
     err = await release_once(request.app, d, raw)
