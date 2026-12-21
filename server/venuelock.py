@@ -31,6 +31,7 @@ import threading
 import time
 import unicodedata
 import csv
+import gzip
 import io
 import shutil
 from datetime import datetime, timedelta
@@ -43,7 +44,7 @@ except ImportError:
     sys.stderr.write("aiohttp não instalado: pip install 'aiohttp>=3.9'\n")
     sys.exit(2)
 
-VERSION = "3.1.4"
+VERSION = "3.1.5"
 LOG = logging.getLogger("venuelock")
 
 USER_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
@@ -108,6 +109,8 @@ DEVICE_MIGRATIONS = [
     ("open_value", "TEXT NOT NULL DEFAULT '1'"),
     ("auto_update", "INTEGER NOT NULL DEFAULT 1"),
     ("ota_ver", "TEXT"),
+    ("ota_gz", "INTEGER NOT NULL DEFAULT 0"),    # 1 = a última atualização enviada foi a comprimida
+    ("ota_nogz", "INTEGER NOT NULL DEFAULT 0"),  # 1 = a comprimida falhou neste ESP: usa o .bin normal
     ("ota_at", "REAL"),
     ("blocked", "INTEGER NOT NULL DEFAULT 0"),
     ("heap", "INTEGER"),
@@ -137,6 +140,8 @@ OUTAGE_MIGRATIONS = [("alerted", "INTEGER NOT NULL DEFAULT 0")]
 FIRMWARE_MIGRATIONS = [
     ("stage", "TEXT NOT NULL DEFAULT 'todos'"),   # 'teste' = só dispositivos de teste recebem
     ("rollback", "INTEGER NOT NULL DEFAULT 0"),   # 1 = volta de versão autorizada (permite versão menor)
+    ("gz_md5", "TEXT"),                           # atualização comprimida (gzip): o ESP descompacta ao instalar
+    ("gz_size", "INTEGER"),
 ]
 
 
@@ -329,7 +334,7 @@ class Store:
     def update_device(self, did: int, **f: Any) -> None:
         allowed = {"name", "policy", "grace_s", "release_ms", "pin", "egress_ok", "armed",
                    "fw", "ip", "host", "rssi", "boot", "last_seen",
-                   "api_token", "open_value", "auto_update", "ota_ver", "ota_at", "blocked",
+                   "api_token", "open_value", "auto_update", "ota_ver", "ota_at", "blocked", "ota_gz", "ota_nogz",
                    "heap", "heap_min", "maxblk", "uptime", "beta",
                    "armed_at", "unlock_alerted", "mem_alerted",
                    "active_high", "ap_name", "wifi_ssid", "notes", "boot_hist", "boot_quick", "boot_seq"}
@@ -1005,10 +1010,16 @@ async def maybe_ota(app: web.Application, d: dict, force: bool = False) -> str:
             return "atualização automática desligada"
         if d["ota_ver"] == fw["version"] and d["ota_at"] and time.time() - d["ota_at"] < OTA_RETRY_S:
             return "aguardando nova tentativa"
-    await c.send_signed({"k": "ota", "path": f"/fw/{fw['version']}.bin", "md5": fw["md5"], "ver": fw["version"],
-                         "size": fw["size"]})
-    st.update_device(d["id"], ota_ver=fw["version"], ota_at=time.time())
-    st.event(d["id"], "ota_enviado", "servidor", f"{d['fw'] or '?'} -> {fw['version']}")
+    gz = None if d["ota_nogz"] else ensure_gz(st, app[FWDIR], fw["version"])
+    if gz:  # comprimida: ocupa ~70% e cabe com folga ao lado da versão atual
+        await c.send_signed({"k": "ota", "path": f"/fw/{fw['version']}.gz", "md5": gz[0], "ver": fw["version"],
+                             "size": gz[1]})
+    else:
+        await c.send_signed({"k": "ota", "path": f"/fw/{fw['version']}.bin", "md5": fw["md5"], "ver": fw["version"],
+                             "size": fw["size"]})
+    st.update_device(d["id"], ota_ver=fw["version"], ota_at=time.time(), ota_gz=1 if gz else 0)
+    st.event(d["id"], "ota_enviado", "servidor", f"{d['fw'] or '?'} -> {fw['version']}" +
+             (f" (comprimida {gz[1] // 1024} KB)" if gz else ""))
     LOG.info("ota %s: %s -> %s", d["uuid"], d["fw"], fw["version"])
     return ""
 
@@ -1069,8 +1080,10 @@ def store_firmware(st: Store, fwdir: str, data: bytes, stage: str | None = None)
         f.write(data)
     os.replace(tmp, path)
     st.x("INSERT INTO firmware(version,md5,size,created_at,published) VALUES(?,?,?,?,0) "
-         "ON CONFLICT(version) DO UPDATE SET md5=excluded.md5, size=excluded.size, created_at=excluded.created_at",
+         "ON CONFLICT(version) DO UPDATE SET md5=excluded.md5, size=excluded.size, created_at=excluded.created_at, "
+         "gz_md5=NULL, gz_size=NULL",
          (ver, md5, len(data), time.time()))
+    ensure_gz(st, fwdir, ver)
     if stage not in ("teste", "todos"):
         # Com algum dispositivo de teste marcado, a versão nova vai primeiro só para ele
         stage = "teste" if st.one("SELECT id FROM devices WHERE beta=1 LIMIT 1") else "todos"
@@ -1112,9 +1125,39 @@ async def h_fw_upload(request: web.Request) -> web.Response:
     return web.json_response({"version": ver, "md5": md5, "size": len(data), "sent": sent})
 
 
+def ensure_gz(st: Store, fwdir: str, ver: str) -> tuple[str, int] | None:
+    """Gera (uma vez) a versão gzip do firmware. O bootloader do núcleo ESP8266 3.x descompacta ao
+    instalar, então a atualização só precisa caber comprimida ao lado da versão em uso."""
+    row = st.one("SELECT md5, gz_md5, gz_size FROM firmware WHERE version=?", (ver,))
+    src, dst = os.path.join(fwdir, f"{ver}.bin"), os.path.join(fwdir, f"{ver}.gzbin")
+    if row is None or not os.path.isfile(src):
+        return None
+    if row["gz_md5"] and os.path.isfile(dst):
+        return row["gz_md5"], row["gz_size"]
+    try:
+        with open(src, "rb") as f:
+            data = f.read()
+        if hashlib.md5(data).hexdigest() != row["md5"]:
+            LOG.error("firmware %s: .bin não confere com o md5 do banco; sem versão comprimida", ver)
+            return None
+        gz = gzip.compress(data, compresslevel=9, mtime=0)
+        if gzip.decompress(gz) != data:
+            raise ValueError("gzip não confere")
+        with open(dst + ".tmp", "wb") as f:
+            f.write(gz)
+        os.replace(dst + ".tmp", dst)
+    except (OSError, ValueError) as e:
+        LOG.error("firmware %s: falha ao comprimir (%s); usando o .bin normal", ver, e)
+        return None
+    md5 = hashlib.md5(gz).hexdigest()
+    st.x("UPDATE firmware SET gz_md5=?, gz_size=? WHERE version=?", (md5, len(gz), ver))
+    LOG.info("firmware %s comprimido: %d -> %d bytes", ver, len(data), len(gz))
+    return md5, len(gz)
+
+
 async def h_fw_file(request: web.Request) -> web.StreamResponse:
     ver = request.match_info["ver"]
-    path = os.path.join(request.app[FWDIR], f"{ver}.bin")
+    path = os.path.join(request.app[FWDIR], f"{ver}.gzbin" if request.path.endswith(".gz") else f"{ver}.bin")
     if not FWVER_RE.match(ver) or not os.path.isfile(path):
         raise web.HTTPNotFound()
     # O .bin contém o secret da conta: só entrega a um ESP que prove conhecê-lo.
@@ -1220,6 +1263,8 @@ async def handle_esp_msg(app: web.Application, c: DevConn, m: dict) -> None:
                  str(m.get("d", ""))[:120] or None, ts=time.time() - ago / 1000)
         if m.get("k") == "boot":
             check_spike(st, c.did, str(m.get("d", "")), time.time() - ago / 1000)
+        if m.get("k") == "ota_falha":
+            ota_gz_failed(st, c.did, str(m.get("d", "")))
         if m.get("k") == "ota_falha" and "sem espaco" in str(m.get("d", "")):
             # Memória gravada com FS:64KB: OTA nunca vai caber. Para de tentar (cada tentativa desconecta).
             st.update_device(c.did, auto_update=0)
@@ -1235,6 +1280,18 @@ async def handle_esp_msg(app: web.Application, c: DevConn, m: dict) -> None:
             if isinstance(m.get(key), int):
                 f[col] = m[key]
         st.update_device(c.did, **f)
+
+
+def ota_gz_failed(st: Store, did: int, why: str, rebooted: bool = False) -> None:
+    """A comprimida falhou na gravação (ou o ESP voltou na versão antiga): as próximas vão no .bin normal."""
+    d = st.device(did)
+    if not d or not d["ota_gz"] or d["ota_nogz"]:
+        return
+    if rebooted or any(k in why for k in ("update.begin", "md5/fim", "incompleto")):
+        st.update_device(did, ota_nogz=1, ota_at=None)
+        st.event(did, "config", "servidor", "atualização comprimida falhou neste dispositivo: "
+                 "as próximas vão sem compressão")
+        LOG.warning("device %s: OTA comprimida falhou (%s); voltando ao .bin", did, why[:80])
 
 
 def check_spike(st: Store, did: int, reason: str, bts: float) -> None:
@@ -1378,7 +1435,11 @@ async def ws_esp(request: web.Request) -> web.WebSocketResponse:
     ota_txt = f" ota {int(otafree) // 1024} KB livres" if isinstance(otafree, int) else ""
     st.event(did, "online", "esp", f"ip {ip} fw {hello.get('fw', '?')} heap {hello.get('heap', '?')}{ota_txt} boot={hello.get('boot', '')}")
     if d["ota_ver"] and d["ota_ver"] == hello.get("fw") and d["fw"] != hello.get("fw"):
-        st.event(did, "ota_ok", "esp", f"{d['fw']} -> {hello.get('fw')}")
+        st.event(did, "ota_ok", "esp", f"{d['fw']} -> {hello.get('fw')}" + (" (comprimida)" if d["ota_gz"] else ""))
+    elif d["ota_gz"] and d["ota_ver"] and d["ota_ver"] != hello.get("fw") and d["ota_at"] \
+            and time.time() - d["ota_at"] < 600 and str(hello.get("boot", "")).startswith("Software/System restart") \
+            and (not isinstance(hello.get("bs"), int) or hello["bs"] != d["boot_seq"]):  # reiniciou de fato
+        ota_gz_failed(st, did, "reiniciou na versão antiga", rebooted=True)
     LOG.info("esp %s/%s online de %s", user["username"], uuid, ip)
     await c.send_signed(cfg_payload(st.device(did)))
     await maybe_ota(app, st.device(did))
@@ -1986,6 +2047,7 @@ def build_app(store: Store, fwdir: str) -> web.Application:
     r.add_post("/api/firmware", h_fw_upload)
     r.add_post("/api/firmware/{ver}/publish", h_fw_publish)
     r.add_get("/fw/{ver}.bin", h_fw_file)
+    r.add_get("/fw/{ver}.gz", h_fw_file)
     for path, handler in (("update", h_blynk_update), ("get", h_blynk_get), ("isHardwareConnected", h_blynk_connected)):
         r.add_route("GET", f"/external/api/{path}", handler)
         r.add_route("POST", f"/external/api/{path}", handler)

@@ -84,8 +84,12 @@ docker run --rm -v "$BUILD:/work" "$IMAGE" \
 BIN="$BUILD/out/VENUE_Lock_v2.ino.bin"
 [[ -f $BIN ]] || die "a compilação falhou (veja as mensagens acima)"
 SIZE=$(stat -c %s "$BIN")
-log "Tamanho: $SIZE bytes (limite para atualizar pelo ar: ~508000)"
-(( SIZE < 490000 )) || warn "firmware com $SIZE bytes: pouca folga para atualização pelo ar (limite ~508 KB)"
+GZSIZE=$(gzip -9 -n -c "$BIN" | wc -c)
+log "Tamanho: $SIZE bytes, comprimido $GZSIZE bytes (a atualização pelo ar vai comprimida)"
+# Área do programa (1 MB sem FS): ~1.028.000 bytes. Comprimida, a nova precisa caber ao lado da atual
+# e, descomprimida, antes da comprimida. Sem compressão (fallback) o teto é ~514 KB.
+(( SIZE < 600000 )) || warn "firmware com $SIZE bytes: perto do limite da atualização comprimida (~650 KB)"
+(( SIZE < 514000 )) || warn "acima de ~514 KB: ESPs em que a comprimida falhar não conseguem atualizar pelo ar"
 
 # ----------------------------------------------------------------- publica
 install -o 1000 -g 1000 -m 600 "$BIN" "$DIR/data/incoming.bin"

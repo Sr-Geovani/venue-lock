@@ -12,6 +12,8 @@
 //   4) Botão GPIO2: toque = libera | segurar 4 s = portal de configuração
 // Atualização remota (OTA): o servidor manda a ordem assinada; o ESP baixa o .bin
 // pelo HTTPS e confere o MD5 recebido pelo canal autenticado antes de gravar.
+// (comprimido em gzip desde o servidor 3.1.5: o bootloader do núcleo 3.x descompacta ao instalar,
+// então só o arquivo comprimido, ~70% do tamanho, precisa caber ao lado da versão em uso)
 // Arduino IDE -> Flash Size: "1MB (FS:none OTA:~502KB)" (obrigatório para OTA).
 // =============================================================================
 #include <ESP8266WiFi.h>
@@ -29,7 +31,7 @@ extern "C" {
 #include <user_interface.h>
 }
 
-#define FW_VERSION      "2.6.6"     // mude a cada nova versão antes de exportar o .bin
+#define FW_VERSION      "2.6.7"     // mude a cada nova versão antes de exportar o .bin
 
 // ============================ CONFIGURAÇÃO FIXA ==============================
 // Gravada no firmware: o instalador NÃO vê nem altera. No portal do ESP só
