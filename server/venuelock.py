@@ -43,7 +43,7 @@ except ImportError:
     sys.stderr.write("aiohttp não instalado: pip install 'aiohttp>=3.9'\n")
     sys.exit(2)
 
-VERSION = "3.1.3"
+VERSION = "3.1.4"
 LOG = logging.getLogger("venuelock")
 
 USER_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
@@ -119,6 +119,9 @@ DEVICE_MIGRATIONS = [
     ("ap_name", "TEXT"),
     ("wifi_ssid", "TEXT"),
     ("notes", "TEXT"),           # endereço, contato, observações do ponto
+    ("boot_hist", "TEXT"),       # caixa-preta do ESP (firmware 2.6.6+): últimos reinícios, JSON
+    ("boot_quick", "INTEGER"),   # reinícios seguidos com menos de 60 s ligado
+    ("boot_seq", "INTEGER"),     # reinícios desde a última falta de energia
     ("armed_at", "REAL"),
     ("unlock_alerted", "INTEGER NOT NULL DEFAULT 0"),
     ("mem_alerted", "INTEGER NOT NULL DEFAULT 0"),
@@ -329,7 +332,7 @@ class Store:
                    "api_token", "open_value", "auto_update", "ota_ver", "ota_at", "blocked",
                    "heap", "heap_min", "maxblk", "uptime", "beta",
                    "armed_at", "unlock_alerted", "mem_alerted",
-                   "active_high", "ap_name", "wifi_ssid", "notes"}
+                   "active_high", "ap_name", "wifi_ssid", "notes", "boot_hist", "boot_quick", "boot_seq"}
         if set(f) - allowed:
             raise ValueError(f"campos inválidos: {set(f) - allowed}")
         if f:
@@ -373,7 +376,11 @@ class Hub:
                                "armed", "fw", "ip", "host", "rssi", "boot", "last_seen", "created_at",
                                "api_token", "open_value", "auto_update", "blocked",
                                "heap", "heap_min", "maxblk", "uptime", "beta",
-                               "active_high", "ap_name", "wifi_ssid", "notes")}
+                               "active_high", "ap_name", "wifi_ssid", "notes", "boot_quick", "boot_seq")}
+        try:
+            v["boot_hist"] = json.loads(d["boot_hist"]) if d.get("boot_hist") else []
+        except ValueError:
+            v["boot_hist"] = []
         v["owner"] = d.get("owner")
         v["host"] = host_slug(d["name"], d["uuid"])  # nome.local acompanha o nome do app
         c = self.conns.get(d["id"])
@@ -1131,7 +1138,7 @@ async def h_device_ota(request: web.Request) -> web.Response:
 # Categorias do log (filtro do app)
 EVENT_CATS = {
     "acesso": ("release", "relock", "lock", "unlock", "ignorado"),
-    "conexao": ("online", "offline", "srv_off", "queda_libera", "queda_fim", "ap_emerg", "boot", "pico", "wifi_ok", "wifi_falha"),
+    "conexao": ("online", "offline", "srv_off", "queda_libera", "queda_fim", "ap_emerg", "boot", "pico", "loop", "wifi_ok", "wifi_falha"),
 }
 
 
@@ -1235,6 +1242,8 @@ def check_spike(st: Store, did: int, reason: str, bts: float) -> None:
     fonte fraca ou compartilhada). Reinício pedido (OTA, Reiniciar, portal) não conta."""
     if not reason or reason.startswith(("Software/System restart", "Deep-Sleep")):
         return
+    if st.one("SELECT 1 FROM events WHERE device_id=? AND kind='pico' AND ts>?", (did, bts - 90)):
+        return  # a caixa-preta do ESP já apontou
     acc = st.one("SELECT ts, kind FROM events WHERE device_id=? AND kind IN ('release','relock','lock','unlock') "
                  "AND ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT 1", (did, bts - 45, bts + 1))
     if acc:
@@ -1242,6 +1251,45 @@ def check_spike(st: Store, did: int, reason: str, bts: float) -> None:
                  f"reiniciou {max(0, int(bts - acc['ts']))} s depois de "
                  f"{'liberar' if acc['kind'] in ('release', 'unlock') else 'trancar'} ({reason[:40]}). "
                  "Possível pico do eletroímã: instale diodo 1N4007 no ímã ou confira a fonte", ts=bts + 0.001)
+
+
+RESET_REASONS = {0: "Falta de energia", 1: "Watchdog de hardware", 2: "Exceção (travou)",
+                 3: "Watchdog de software", 4: "Reinício pedido", 5: "Deep sleep", 6: "Reset externo"}
+BOOT_STAGES = {0: "início", 1: "Wi-Fi", 2: "servidor", 3: "configuração", 4: "emergência", 5: "atualização"}
+
+
+def check_blackbox(st: Store, did: int, hello: dict) -> None:
+    """Caixa-preta do ESP (2.6.6+): grava o histórico e aponta looping e pico do relé."""
+    bh = hello.get("bh")
+    if not isinstance(bh, list):
+        return
+    recs = []
+    for r in bh[-8:]:
+        if isinstance(r, list) and len(r) >= 6 and all(isinstance(x, int) for x in r[:6]):
+            recs.append({"reason": r[0], "exc": r[1], "epc": r[2] & 0xFFFFFFFF,
+                         "up": None if r[3] < 0 else r[3], "stage": None if r[4] == 255 else r[4],
+                         "drel": None if r[5] == 255 else r[5]})
+    quick = hello.get("bq") if isinstance(hello.get("bq"), int) else 0
+    prev = st.one("SELECT boot_seq FROM devices WHERE id=?", (did,))
+    new_life = not prev or prev["boot_seq"] != hello.get("bs")  # reconexão sem reiniciar repete o mesmo hello
+    st.update_device(did, boot_hist=json.dumps(recs), boot_quick=quick,
+                     boot_seq=hello.get("bs") if isinstance(hello.get("bs"), int) else None)
+    if not recs or not new_life:
+        return
+    cur, now = recs[-1], time.time()
+    if cur["reason"] not in (4, 5) and cur["drel"] is not None and cur["drel"] <= 5 \
+            and not st.one("SELECT 1 FROM events WHERE device_id=? AND kind='pico' AND ts>?", (did, now - 90)):
+        st.event(did, "pico", "esp:caixa-preta",
+                 f"reiniciou {cur['drel']} s depois de o relé mudar ({RESET_REASONS.get(cur['reason'], cur['reason'])}). "
+                 "Possível pico do eletroímã: instale diodo 1N4007 no ímã ou confira a fonte")
+    if quick >= 3 and not st.one("SELECT 1 FROM events WHERE device_id=? AND kind='loop' AND ts>?",
+                                 (did, now - 1800)):
+        tail = recs[-min(quick, len(recs)):]
+        stages = {BOOT_STAGES.get(r["stage"], "?") for r in tail if r["stage"] is not None}
+        why = ", ".join(sorted({RESET_REASONS.get(r["reason"], str(r["reason"])) for r in tail}))
+        st.event(did, "loop", "esp:caixa-preta",
+                 f"reiniciou {quick} vezes seguidas com menos de 1 min ligado ({why}; "
+                 f"chegava até: {', '.join(sorted(stages)) or '?'})")
 
 
 def apply_local_cfg(st: Store, did: int, lcfg: dict) -> dict:
@@ -1322,6 +1370,7 @@ async def ws_esp(request: web.Request) -> web.WebSocketResponse:
             st.event(did, "config", "esp:portal", json.dumps(applied, ensure_ascii=False))
             LOG.info("esp %s/%s: ajustes do portal local aplicados %s", user["username"], uuid, applied)
     st.close_outage(did)
+    check_blackbox(st, did, hello)
     if isinstance(hello.get("heap"), int):
         st.update_device(did, heap=hello["heap"], heap_min=hello["heap"], uptime=0,
                          maxblk=hello["maxblk"] if isinstance(hello.get("maxblk"), int) else None)
@@ -1595,6 +1644,8 @@ async def alert_tick(app: web.Application) -> None:
                          f"Origem: {html_esc(e['source'])}.")
         elif e["kind"] == "ota_falha":
             await notify(app, d, "ota_fail", f"⚠️ Atualização falhou em <b>{html_esc(d['name'])}</b>: {html_esc(det)}")
+        elif e["kind"] == "loop":
+            await notify(app, d, "reboot", f"🔁 <b>{html_esc(d['name'])}</b> {html_esc(det[:200])}")
         elif e["kind"] == "pico":
             await notify(app, d, "reboot", f"⚡ <b>{html_esc(d['name'])}</b> {html_esc(det[:200])}")
         elif e["kind"] == "boot" and det and not any(det.startswith(b) for b in NORMAL_BOOTS) \

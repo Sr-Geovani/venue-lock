@@ -174,6 +174,25 @@ function dayLabel(ts){const d=new Date(ts*1000),t=new Date();const y=new Date();
   if(dayKey(ts)===dayKey(t/1000))return"Hoje";if(dayKey(ts)===dayKey(y/1000))return"Ontem";
   return d.toLocaleDateString("pt-BR",{weekday:"short",day:"2-digit",month:"2-digit",year:d.getFullYear()!==t.getFullYear()?"numeric":undefined})}
 function ago(ts){if(!ts)return"nunca";const s=Math.max(0,Date.now()/1000-ts);if(s<60)return"agora";if(s<3600)return Math.floor(s/60)+" min";if(s<86400)return Math.floor(s/3600)+" h";return Math.floor(s/86400)+" d"}
+const RST={0:"Falta de energia",1:"Watchdog de hardware",2:"Travou (exceção)",3:"Watchdog de software",4:"Reinício pedido",5:"Deep sleep",6:"Reset externo"};
+const STG={0:"início",1:"Wi-Fi",2:"servidor",3:"configuração",4:"emergência",5:"atualização"};
+function blackBox(d){
+  const h=d.boot_hist||[];
+  if(!h.length)return el("div",{class:"small mut",style:"margin-top:8px"},fwAtLeast(d,2,6,6)?"Caixa-preta: ainda sem registro.":"Caixa-preta de reinícios: disponível a partir do firmware 2.6.6.");
+  const q=d.boot_quick||0;
+  const rows=h.slice().reverse().map((r,i)=>{
+    const bad=r.reason===1||r.reason===2||r.reason===3;
+    const parts=[RST[r.reason]||("motivo "+r.reason)];
+    if(r.reason===2)parts.push(`exceção ${r.exc} em 0x${(r.epc>>>0).toString(16)}`);
+    parts.push(r.up==null?"sem registro antes (energia caiu ou 1ª vez)":`estava ligado havia ${dur(r.up)}`);
+    if(r.stage!=null)parts.push("tinha chegado até: "+(STG[r.stage]||r.stage));
+    if(r.drel!=null&&r.drel<=5&&r.reason!==4)parts.push(`⚡ ${r.drel} s depois de o relé mudar`);
+    return el("li",{style:"margin:3px 0;color:"+(bad||(r.drel!=null&&r.drel<=5&&r.reason!==4)?"var(--bad)":"var(--mut)")},(i===0?"Mais recente: ":"")+parts.join(" · "));
+  });
+  return el("details",{style:"margin-top:10px"+(q>=3?";border-left:3px solid var(--bad);padding-left:8px":"")},
+    el("summary",{class:"small"},`Caixa-preta: últimos ${h.length} reinícios`+(d.boot_seq?` · ${d.boot_seq} desde a última falta de energia`:"")+(q>=3?` · 🔁 ${q} seguidos com menos de 1 min`:"")),
+    el("ol",{class:"small",style:"padding-left:18px;margin:6px 0"},...rows));
+}
 function dur(s){s=Math.round(s);if(s<60)return s+" s";if(s<3600)return Math.floor(s/60)+" min "+(s%60)+" s";if(s<86400)return Math.floor(s/3600)+" h "+Math.floor(s%3600/60)+" min";return Math.floor(s/86400)+" d "+Math.floor(s%86400/3600)+" h"}
 async function api(m,p,b){const r=await fetch(p,{method:m,headers:{"Authorization":"Bearer "+TOK,"Content-Type":"application/json"},body:b===undefined?undefined:JSON.stringify(b)});
   const d=await r.json().catch(()=>({}));if(r.status===401&&p!=="/api/login"){logout();throw new Error("Sessão expirada")}if(!r.ok)throw new Error(d.error||("Erro "+r.status));return d}
@@ -197,7 +216,7 @@ const EV={
   ota_enviado:["Atualização enviada","⇣","info"],ota_ok:["Firmware atualizado","✓","ok"],ota_falha:["Falha na atualização","!","bad"],bloqueado:["Bloqueada (aberturas recusadas)","🚫","bad"],desbloqueado:["Desbloqueada","✓","ok"],recusado_blq:["Abertura recusada: bloqueada","🚫","bad"],
   reboot:["Reinício solicitado","↻","mut"],portal:["Portal de configuração aberto","⚙","warn"],portal_login:["Login no portal do dispositivo","🔑","mut"],
   portal_bloq:["Portal bloqueado (senha errada)","!","bad"],pin_bloq:["Acesso local bloqueado (PIN errado)","!","bad"],wifi_config:["Wi-Fi alterado","📶","info"],created:["Cadastrado","＋","info"],
-  wifi_ok:["Wi-Fi trocado pelo painel","📶","ok"],wifi_falha:["Falha ao trocar Wi-Fi (voltou para a rede anterior)","📶","bad"],factory:["Reset de fábrica","⟲","bad"],pico:["Reiniciou logo após acionar (possível pico do ímã)","⚡","bad"]};
+  wifi_ok:["Wi-Fi trocado pelo painel","📶","ok"],wifi_falha:["Falha ao trocar Wi-Fi (voltou para a rede anterior)","📶","bad"],factory:["Reset de fábrica","⟲","bad"],pico:["Reiniciou logo após acionar (possível pico do ímã)","⚡","bad"],loop:["Reiniciando em looping","🔁","bad"]};
 function evInfo(e){const b=EV[e.kind]||[e.kind,"•","mut"];let tone=b[2],detail=e.detail||"";
   if(/^recusado|sem confirmação|falha/i.test(detail)){tone="bad"}
   if(detail==="ok")detail="";
@@ -542,6 +561,7 @@ function settingsView(d){
     el("div",{class:"small mut",style:"margin-top:10px"},`Firmware ${d.fw||"?"} · IP ${d.ip||"—"} · sinal ${d.rssi?d.rssi+" dBm":"—"}`),
     d.heap?el("div",{class:"small",style:"margin-top:4px;color:"+((d.heap_min||d.heap)<6000?"var(--bad)":(d.heap_min||d.heap)<8000?"var(--warn)":"var(--mut)")},
       `Memória livre ${(d.heap/1024).toFixed(1)} KB · menor desde que ligou ${((d.heap_min||d.heap)/1024).toFixed(1)} KB`+(d.maxblk?` · maior bloco ${(d.maxblk/1024).toFixed(1)} KB`:"")+(d.uptime?` · ligado há ${dur(d.uptime)}`:"")):null,
+    blackBox(d),
     el("button",{type:"button",class:"bad full",style:"margin-top:18px",disabled:!d.online,onclick:()=>factoryReset(d)},"Reset de fábrica (apaga Wi-Fi e ajustes do ESP)"),
     el("button",{type:"button",class:"bad full",style:"margin-top:8px",onclick:async()=>{if(!confirm(`Remover "${d.name}" do painel? Ele volta a aparecer se reconectar.`))return;try{await api("DELETE","/api/devices/"+d.id);closeSheet()}catch(e){toast(e.message)}}},"Remover dispositivo"));
   f.addEventListener("invalid",e=>{const m=$("#saveMsg");if(m){m.style.color="var(--bad)";m.textContent="Confira o campo "+({name:"Nome",release_s:"Tempo de liberação (1 a 60 s)",grace_s:"Tempo sem servidor (mínimo 10 s)",pin:"PIN (8 a 16 letras/números)"}[e.target.name]||e.target.name)}},true);

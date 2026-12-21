@@ -29,7 +29,7 @@ extern "C" {
 #include <user_interface.h>
 }
 
-#define FW_VERSION      "2.6.5"     // mude a cada nova versão antes de exportar o .bin
+#define FW_VERSION      "2.6.6"     // mude a cada nova versão antes de exportar o .bin
 
 // ============================ CONFIGURAÇÃO FIXA ==============================
 // Gravada no firmware: o instalador NÃO vê nem altera. No portal do ESP só
@@ -366,11 +366,62 @@ bool effectivePolicyHold() { return cfg.policy == POLICY_HOLD && cfg.egress; }
 
 void sendState();
 
+// ------------------------------------------------------------------ caixa-preta (memória RTC)
+// Sobrevive a travamento, watchdog e reinício (não a falta de energia). Guarda as últimas
+// 8 vidas do ESP: motivo do reinício, exceção, quanto tempo ficou ligado, até onde chegou
+// (Wi-Fi, servidor...) e se o relé tinha acabado de mudar. Vai para o servidor no hello,
+// então mesmo um ESP que reinicia em looping sem conectar mostra o que aconteceu ao voltar.
+// Os primeiros 128 bytes da RTC do usuário são do eboot (OTA): usamos a partir do bloco 32.
+enum : uint8_t { ST_BOOT = 0, ST_WIFI = 1, ST_SRV = 2, ST_PORTAL = 3, ST_EMERG = 4, ST_OTA = 5 };
+struct BootRec { uint8_t reason, exc, stage, dRel; uint32_t epc, upS; };
+struct RtcBox {
+  uint32_t magic, crc;
+  uint32_t seq;            // reinícios desde a última falta de energia
+  uint8_t head, n, quick, relay;  // quick: reinícios seguidos com menos de 60 s ligado
+  uint32_t upS, relUpS;    // vida atual: segundos ligado e quando o relé mudou pela última vez
+  uint8_t stage, pad[3];
+  BootRec r[8];
+};
+RtcBox rtc;
+const uint32_t RTC_MAGIC = 0x564C4231;  // "VLB1"
+const uint32_t RTC_OFF = 32;
+uint32_t rtcSavedAt = 0;
+
+uint32_t rtcCrc() {
+  uint32_t c = 2166136261u; const uint8_t* b = (const uint8_t*)&rtc + 8;
+  for (size_t i = 0; i < sizeof(rtc) - 8; i++) { c ^= b[i]; c *= 16777619u; }
+  return c;
+}
+void rtcSave() { rtc.upS = millis() / 1000; rtc.crc = rtcCrc(); ESP.rtcUserMemoryWrite(RTC_OFF, (uint32_t*)&rtc, sizeof(rtc)); rtcSavedAt = millis(); }
+void rtcStage(uint8_t st) { if (rtc.stage < st || st == ST_BOOT) { rtc.stage = st; rtcSave(); } }
+void rtcBoot() {
+  bool ok = ESP.rtcUserMemoryRead(RTC_OFF, (uint32_t*)&rtc, sizeof(rtc)) && rtc.magic == RTC_MAGIC && rtc.crc == rtcCrc();
+  if (!ok) { memset(&rtc, 0, sizeof(rtc)); rtc.magic = RTC_MAGIC; }
+  rst_info* ri = ESP.getResetInfoPtr();
+  BootRec b; memset(&b, 0, sizeof(b));
+  b.reason = ri->reason; b.exc = ri->exccause; b.epc = ri->epc1;
+  if (ok) {  // a vida anterior foi registrada: tempo ligado, etapa e relé
+    b.upS = rtc.upS; b.stage = rtc.stage;
+    uint32_t d = rtc.upS >= rtc.relUpS ? rtc.upS - rtc.relUpS : 255;
+    b.dRel = rtc.relUpS ? (d > 254 ? 254 : d) : 255;
+    bool asked = ri->reason == REASON_SOFT_RESTART || ri->reason == REASON_DEEP_SLEEP_AWAKE;
+    rtc.quick = (!asked && rtc.upS < 60) ? rtc.quick + 1 : 0;
+  } else {
+    b.upS = 0xFFFFFFFF; b.dRel = 255; b.stage = 255;  // sem registro: faltou energia (ou primeira vez)
+    rtc.quick = 0;
+  }
+  rtc.r[(rtc.head + rtc.n) % 8] = b;
+  if (rtc.n < 8) rtc.n++; else rtc.head = (rtc.head + 1) % 8;
+  rtc.seq++; rtc.relUpS = 0; rtc.stage = ST_BOOT;
+  rtcSave();
+}
+
 void applyRelay() {
   bool on = cfg.armed && !pulseActive && !offlineFree && !(portalMode && !portalRemote);
   if (on == relayOn) return;
   relayOn = on;
   digitalWrite(RELAY_GPIO, (on == (bool)cfg.activeHigh) ? HIGH : LOW);
+  rtc.relay = on; rtc.relUpS = millis() / 1000; if (!rtc.relUpS) rtc.relUpS = 1; rtcSave();
   LOGF("[rele] %s (armed=%d pulso=%d queda=%d portal=%d)", on ? "TRANCADO" : "LIVRE",
        cfg.armed, pulseActive, offlineFree, portalMode);
   sendState();
@@ -584,6 +635,13 @@ void wsEvent(WStype_t type, uint8_t* payload, size_t len) {
         h["fw"] = FW_VERSION; h["ip"] = WiFi.localIP().toString(); h["host"] = mdnsName();
         h["rssi"] = WiFi.RSSI(); h["armed"] = (bool)cfg.armed; h["relay"] = relayOn; h["free"] = offlineFree;
         h["boot"] = ESP.getResetInfo(); h["tag"] = FW_TAG;  // inclui exceção/endereço se travou
+        h["bq"] = rtc.quick; h["bs"] = rtc.seq;
+        JsonArray bh = h["bh"].to<JsonArray>();  // caixa-preta: da mais antiga para a atual
+        for (uint8_t i = 0; i < rtc.n; i++) {
+          const BootRec& b = rtc.r[(rtc.head + i) % 8];
+          JsonArray a = bh.add<JsonArray>();
+          a.add(b.reason); a.add(b.exc); a.add(b.epc); a.add((int32_t)b.upS); a.add(b.stage); a.add(b.dRel);
+        }
         h["heap"] = ESP.getFreeHeap(); h["maxblk"] = ESP.getMaxFreeBlockSize();
         h["otafree"] = ESP.getFreeSketchSpace();  // espaço para a próxima atualização
         h["ah"] = cfg.activeHigh; h["ap"] = cfg.ap; h["ssid"] = cfg.ssid;  // o painel mostra e altera
@@ -600,7 +658,7 @@ void wsEvent(WStype_t type, uint8_t* payload, size_t len) {
           ws.disconnect();
           return;
         }
-        wsAuthed = true; lastLinkMs = millis();
+        wsAuthed = true; lastLinkMs = millis(); rtcStage(ST_SRV);
         if (cfg.lcfgDirty) { cfg.lcfgDirty = 0; cfgSave(); }
         LOGF("[ws] autenticado nos dois sentidos");
         flushEvents();
@@ -1053,7 +1111,7 @@ void pExit() {
 }
 
 void startPortal(bool remote) {
-  portalMode = true;
+  portalMode = true; rtcStage(ST_PORTAL);
   portalRemote = remote;
   portalActivity = millis();
   firstSetup = !cfg.ssid[0];
@@ -1218,7 +1276,7 @@ void wifiTick() {
       WiFi.softAP(ap.c_str(), cfg.pin);
       dns.setErrorReplyCode(DNSReplyCode::NoError);
       dns.start(53, "*", WiFi.softAPIP());
-      apFallback = true; apIdleSince = 0;
+      apFallback = true; apIdleSince = 0; rtcStage(ST_EMERG);
       WiFi.setAutoReconnect(false);
       WiFi.disconnect(false);  // para a busca contínua: AP estável para o celular conectar
       staTrying = false; staRetryAt = now + STA_RETRY_EVERY_MS;
@@ -1318,6 +1376,7 @@ void runOta() {
   otaPending = false;
   if (portalMode) return;
   LOGF("[ota] iniciando %s -> %s (heap %u)", FW_VERSION, otaVer.c_str(), ESP.getFreeHeap());
+  rtcStage(ST_OTA);
   ws.disconnect();  // libera a sessão TLS do WebSocket para caber a do download
   wsAuthed = false;
   delay(200);
@@ -1337,6 +1396,7 @@ void runOta() {
 
 // ------------------------------------------------------------------ setup / loop
 void setup() {
+  rtcBoot();
   EEPROM.begin(512);
   cfgLoad();
   // Relé no estado salvo ANTES de qualquer outra coisa: queda de energia não destranca
@@ -1380,6 +1440,7 @@ void loop() {
   uint32_t now = millis();
   if (now - heapCheckAt >= 1000) {  // menor memória livre desde o boot (telemetria)
     heapCheckAt = now;
+    if (now - rtcSavedAt >= 5000) { if (WiFi.status() == WL_CONNECTED) rtcStage(ST_WIFI); rtcSave(); }
     uint32_t h = ESP.getFreeHeap();
     if (h < heapMin) heapMin = h;
   }
