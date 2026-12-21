@@ -29,7 +29,7 @@ extern "C" {
 #include <user_interface.h>
 }
 
-#define FW_VERSION      "2.5.3"     // mude a cada nova versão antes de exportar o .bin
+#define FW_VERSION      "2.5.4"     // mude a cada nova versão antes de exportar o .bin
 
 // ============================ CONFIGURAÇÃO FIXA ==============================
 // Gravada no firmware: o instalador NÃO vê nem altera. No portal do ESP só
@@ -86,6 +86,13 @@ struct Config {
   uint8_t blocked;        // modo bloqueado: recusa abrir (ocupa um byte de alinhamento: layout e CRC não mudam)
   uint32_t crc;
 } cfg;
+
+// Nome da rede de configuração escolhido no admin do portal. Fica numa área própria da EEPROM
+// (depois do Config): o layout antigo não muda e os ESPs instalados não perdem a configuração.
+static const uint32_t AP_MAGIC = 0x50414C56;  // "VLAP"
+static const int AP_ADDR = 400;
+struct ApCfg { uint32_t magic; char ap[33]; uint32_t crc; } apCfg;
+static_assert(sizeof(Config) <= AP_ADDR && AP_ADDR + sizeof(ApCfg) <= 512, "EEPROM: Config e ApCfg se sobrepõem");
 
 struct Ev { uint32_t at; char k[14]; char src[8]; char d[56]; };
 static const uint8_t EVQ = 24;
@@ -280,6 +287,28 @@ void cfgSave() {
   EEPROM.put(0, cfg);
   if (!EEPROM.commit()) LOGF("[cfg] ERRO ao gravar EEPROM");
 }
+
+void apSave() {
+  apCfg.magic = AP_MAGIC;
+  apCfg.crc = cfgCrc((const uint8_t*)&apCfg, offsetof(ApCfg, crc));
+  EEPROM.put(AP_ADDR, apCfg);
+  if (!EEPROM.commit()) LOGF("[cfg] ERRO ao gravar EEPROM (rede)");
+}
+
+void apLoad() {
+  EEPROM.get(AP_ADDR, apCfg);
+  if (apCfg.magic != AP_MAGIC || apCfg.crc != cfgCrc((const uint8_t*)&apCfg, offsetof(ApCfg, crc))) memset(&apCfg, 0, sizeof(apCfg));
+  apCfg.ap[32] = 0;
+}
+
+// Padrão: ESP configurado usa o nome do ponto; ESP novo usa o código do chip (único)
+String apDefaultName() {
+  String n = provisioned() ? String("VENUE_Lock-") + mdnsName() : String("VENUE_Lock-") + String(ESP.getChipId(), HEX);
+  if (n.length() > 32) n.remove(32);
+  return n;
+}
+
+String setupApName() { return apCfg.ap[0] ? String(apCfg.ap) : apDefaultName(); }
 
 void cfgLoad() {
   EEPROM.get(0, cfg);
@@ -654,6 +683,7 @@ button{font-weight:600}.a{background:#1d3a35;color:#4fd1b5}.d{background:#3a1f22
 <button class="a" onclick="login()">Entrar</button><button onclick="show('vWifi')">Voltar</button></div>
 <div id="vAdv" class="c h"><b>Configurações avançadas</b>
 <label>Nome do ponto</label><input id="aUuid" autocapitalize="none" maxlength="32">
+<label>Nome da rede de configuração (vazio = padrão; vale na próxima vez que abrir)</label><input id="aAp" autocapitalize="none" maxlength="32">
 <label>Polaridade do relé</label><select id="aAh"><option value="1">Ativo em nível ALTO (padrão ESP-01S Relay)</option><option value="0">Ativo em nível BAIXO</option></select>
 <button onclick="relayTest()">Testar relé (1,5 s)</button>
 <label>Tempo de liberação (ms)</label><input id="aRel" type="number" min="1000" max="60000">
@@ -694,10 +724,10 @@ async function test(){const s=$('pSsid').value.trim(),p=$('pPass').value;if(!s){
 async function save(){try{await post('/p/save',{uuid:$('uuid').value.trim().toLowerCase()});bye('Salvo! O ESP está reiniciando e vai conectar na rede escolhida. Em até 1 minuto ele aparece online no app.')}catch(e){msg(e.message,1)}}
 async function adv(){if(INFO.admin)return loadAdv();show('vLogin');$('lp').focus()}
 async function login(){try{await post('/p/login',{p:$('lp').value});$('lp').value='';INFO.admin=true;if(AFTER==='wifi'){AFTER='adv';show('vWifi');scan(0)}else await loadAdv()}catch(e){msg(e.message,1)}}
-async function loadAdv(){try{const a=await j('/p/adv');$('aUuid').value=a.uuid;$('aAh').value=a.ah;$('aRel').value=a.rel;$('aPol').value=a.pol;$('aGrace').value=a.grace;$('aEg').checked=!!a.eg;
+async function loadAdv(){try{const a=await j('/p/adv');$('aUuid').value=a.uuid;$('aAh').value=a.ah;$('aRel').value=a.rel;$('aPol').value=a.pol;$('aGrace').value=a.grace;$('aEg').checked=!!a.eg;$('aAp').value=a.ap||'';$('aAp').placeholder=a.apdef||'';
  $('aPin').textContent='PIN local (Wi-Fi de emergência e acesso .local): '+(a.pin||'ainda não recebido do servidor');show('vAdv')}catch(e){INFO.admin=false;msg(e.message,1);show('vLogin')}}
-async function saveAdv(){try{await post('/p/adv',{uuid:$('aUuid').value.trim().toLowerCase(),ah:$('aAh').value,rel:$('aRel').value,pol:$('aPol').value,grace:$('aGrace').value,eg:$('aEg').checked?1:0});
- INFO.uuid=$('aUuid').value.trim().toLowerCase();msg('Salvo. Os ajustes sobem para o servidor quando o ESP reconectar.')}catch(e){msg(e.message,1)}}
+async function saveAdv(){try{await post('/p/adv',{uuid:$('aUuid').value.trim().toLowerCase(),ah:$('aAh').value,rel:$('aRel').value,pol:$('aPol').value,grace:$('aGrace').value,eg:$('aEg').checked?1:0,ap:$('aAp').value.trim()});
+ INFO.uuid=$('aUuid').value.trim().toLowerCase();msg('Salvo. Os ajustes sobem para o servidor quando o ESP reconectar. O nome da rede muda na próxima vez que a configuração abrir.')}catch(e){msg(e.message,1)}}
 async function relayTest(){try{await post('/p/relay',{ah:$('aAh').value});msg('Relé acionado por 1,5 s: a fechadura deve TRAVAR e depois soltar. Se fez o contrário, troque a polaridade.')}catch(e){msg(e.message,1)}}
 async function factory(){if(!confirm('Apagar Wi-Fi, nome e ajustes deste ESP?'))return;try{await post('/p/factory',{});bye('Reset de fábrica feito. O ESP reinicia no modo de primeira instalação.')}catch(e){msg(e.message,1)}}
 info().then(()=>{if(INFO.emerg&&!INFO.admin){AFTER='wifi';show('vLogin');msg('Wi-Fi de emergência: entre com a senha de administrador para trocar a rede.')}else scan(0)});
@@ -877,6 +907,7 @@ void pAdvGet() {
   d["uuid"] = cfg.uuid; d["ah"] = cfg.activeHigh; d["rel"] = cfg.releaseMs;
   d["pol"] = cfg.policy == POLICY_HOLD ? "hold" : "release"; d["grace"] = cfg.graceS;
   d["eg"] = cfg.egress; d["pin"] = cfg.pin;
+  d["ap"] = apCfg.ap; d["apdef"] = apDefaultName();
   jsonReply(200, d);
 }
 
@@ -892,6 +923,11 @@ void pAdvSave() {
   if (grace < 10 || grace > 65535) return jsonErr(400, "Tempo sem servidor: 10 a 65535 s");
   if (pol != "release" && pol != "hold") return jsonErr(400, "Politica invalida");
   if (pol == "hold" && !eg) return jsonErr(409, "Manter trancado na queda exige saida livre por hardware instalada");
+  String ap = web.arg("ap"); ap.trim();
+  if (ap.length() > 32) return jsonErr(400, "Nome da rede: maximo 32 caracteres");
+  for (size_t i = 0; i < ap.length(); i++)
+    if (ap[i] < 0x20 || ap[i] > 0x7e) return jsonErr(400, "Nome da rede: use letras sem acento, numeros, espaco, _ ou -");
+  if (web.hasArg("ap") && strcmp(apCfg.ap, ap.c_str())) { strlcpy(apCfg.ap, ap.c_str(), sizeof(apCfg.ap)); apSave(); }
   if (strcmp(cfg.uuid, uuid.c_str())) {
     strlcpy(cfg.uuid, uuid.c_str(), sizeof(cfg.uuid));
     strlcpy(cfg.name, cfg.uuid, sizeof(cfg.name));
@@ -921,6 +957,7 @@ void pFactory() {
   portalActivity = millis();
   if (!requireAdmin()) return;
   cfgDefaults(); cfgSave();
+  memset(&apCfg, 0, sizeof(apCfg)); apSave();
   LOGF("[portal] reset de fábrica");
   jsonOk();
   restartAt = millis() + 1200;
@@ -946,8 +983,9 @@ void startPortal(bool remote) {
   WiFi.mode(WIFI_STA);
   buildScanCache(WiFi.scanNetworks(false, false));  // busca agora, antes do AP existir
   WiFi.mode(WIFI_AP_STA);
-  char ap[33]; snprintf(ap, sizeof(ap), "VENUE_Lock-%06x", ESP.getChipId());
-  WiFi.softAP(ap);  // aberto: só existe na primeira instalação ou com o botão físico
+  String apName = setupApName();
+  const char* ap = apName.c_str();
+  WiFi.softAP(ap);  // aberto: primeira instalação, botão físico ou "Abrir configuração" no app
   dns.setErrorReplyCode(DNSReplyCode::NoError);
   dns.start(53, "*", WiFi.softAPIP());
   LOGF("[portal] AP %s em http://%s", ap, WiFi.softAPIP().toString().c_str());
@@ -1177,6 +1215,7 @@ void runOta() {
 void setup() {
   EEPROM.begin(512);
   cfgLoad();
+  apLoad();
   // Relé no estado salvo ANTES de qualquer outra coisa: queda de energia não destranca
   // por mais tempo que o boot (~100 ms) e não destranca se estava trancado.
   relayOn = !cfg.armed;  // força applyRelay a escrever o pino

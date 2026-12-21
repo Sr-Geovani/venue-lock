@@ -30,7 +30,7 @@ Atualizar depois: `cd /opt/venue-lock && git pull && ./install.sh lock.venuemark
    pela senha de administrador do portal (mínimo 8 caracteres). Servidor, usuário e
    polaridade do relé já vêm preenchidos. Sem essas duas trocas o Arduino IDE não compila. **Nunca envie o `.ino` com o secret para o GitHub.**
 5. Grave com o adaptador USB do ESP-01 (modo PROG).
-6. Ligue no módulo: ele abre o Wi-Fi aberto `VENUE_Lock-xxxxxx` (também abre segurando o botão 4 s).
+6. Ligue no módulo: ele abre o Wi-Fi aberto `VENUE_Lock-xxxxxx` (também abre segurando o botão 5 s ou em App → Ajustes → Abrir configuração). Depois de configurado, a rede passa a se chamar `VENUE_Lock-<nome do ponto>`; um nome próprio pode ser definido em Configurações avançadas.
    - **Sem senha:** escolha a rede na lista, digite a senha do Wi-Fi e toque em Conectar. O ESP
      testa antes de salvar e avisa "senha incorreta" ou "rede não encontrada". Na primeira
      instalação, informe o nome do ponto (o mesmo do sistema).
