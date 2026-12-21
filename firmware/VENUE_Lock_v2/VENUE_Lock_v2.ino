@@ -29,7 +29,7 @@ extern "C" {
 #include <user_interface.h>
 }
 
-#define FW_VERSION      "2.6.1"     // mude a cada nova versão antes de exportar o .bin
+#define FW_VERSION      "2.6.2"     // mude a cada nova versão antes de exportar o .bin
 
 // ============================ CONFIGURAÇÃO FIXA ==============================
 // Gravada no firmware: o instalador NÃO vê nem altera. No portal do ESP só
@@ -639,7 +639,7 @@ button,input{font:inherit;width:100%;border:0;border-radius:14px;padding:15px;ma
 <label class="m" style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" style="width:auto;margin:0" onchange="$('pin').type=this.checked?'text':'password'">mostrar PIN</label><button class="a" onclick="login()">Entrar</button></div>
 <div class="c h" id="ap"><div class="m">Estado</div><div class="s" id="st">—</div><div class="m" id="inf"></div>
 <button class="a" onclick="act('release')">Liberar porta</button><button onclick="act('lock')">Trancar</button><button onclick="act('unlock')">Destrancar</button>
-<a id="cfg" href="/config" class="h"><button>⚙ Configurar Wi-Fi (administrador)</button></a>
+<a id="cfg" href="/config" class="h"><button>⚙ Trocar Wi-Fi</button></a>
 <button onclick="localStorage.removeItem('vlpin');location.reload()">Sair</button></div><div class="m" id="msg"></div>
 <script>)HTML";
 
@@ -813,7 +813,7 @@ async function saveAdv(){try{await post('/p/adv',{uuid:$('aUuid').value.trim().t
  INFO.uuid=$('aUuid').value.trim().toLowerCase();msg('Salvo. Os ajustes sobem para o servidor quando o ESP reconectar. O nome da rede muda na próxima vez que a configuração abrir.')}catch(e){msg(e.message,1)}}
 async function relayTest(){try{await post('/p/relay',{ah:$('aAh').value});msg('Relé acionado por 1,5 s: a fechadura deve TRAVAR e depois soltar. Se fez o contrário, troque a polaridade.')}catch(e){msg(e.message,1)}}
 async function factory(){if(!confirm('Apagar Wi-Fi, nome e ajustes deste ESP?'))return;try{await post('/p/factory',{});bye('Reset de fábrica feito. O ESP reinicia no modo de primeira instalação.')}catch(e){msg(e.message,1)}}
-info().then(()=>{if(INFO.emerg&&!INFO.admin){AFTER='wifi';show('vLogin');msg('Wi-Fi de emergência: entre com a senha de administrador para trocar a rede.')}else scan(0)});
+info().then(()=>{scan(0);if(INFO.emerg)msg('Wi-Fi de emergência: escolha a rede da loja e digite a senha dela. Ajustes avançados pedem a senha de administrador.')});
 </script></body></html>)HTML";
 
 bool portalAuthed() {
@@ -1089,10 +1089,10 @@ void routeNotFound() {
 }
 
 bool viaSoftAP() { return web.client().localIP() == WiFi.softAPIP(); }
-// Configuração pelo Wi-Fi de emergência (VENUE-<nome>, senha = PIN): exige a senha de administrador
+// Configuração pelo Wi-Fi de emergência (senha = PIN): Wi-Fi liberado; ajustes avançados exigem administrador
 bool emergencyConfig() { return !portalMode && apFallback && viaSoftAP(); }
 
-// rotas /p/*: portal do botão (livre) ou Wi-Fi de emergência (só depois do login de administrador)
+// rotas /p/*: PORTAL_OPEN = portal do botão ou emergência; PORTAL_ONLY = na emergência só com administrador
 #define PORTAL_OPEN(fn) []() { if (portalMode || emergencyConfig()) fn(); else web.send(403, F("text/plain"), F("403")); }
 #define PORTAL_ONLY(fn) []() { \
   if (portalMode) fn(); \
@@ -1103,10 +1103,12 @@ void setupWeb() {
   web.on("/", HTTP_GET, routeRoot);
   web.on("/config", HTTP_GET, PORTAL_OPEN(pPage));
   web.on("/p/info", HTTP_GET, PORTAL_OPEN(pInfo));
-  web.on("/p/scan", HTTP_GET, PORTAL_ONLY(pScan));
-  web.on("/p/wifi", HTTP_POST, PORTAL_ONLY(pWifiStart));
-  web.on("/p/wifi", HTTP_GET, PORTAL_ONLY(pWifiStatus));
-  web.on("/p/save", HTTP_POST, PORTAL_ONLY(pSave));
+  // Wi-Fi: no portal do botão (livre) e na emergência só com o PIN (quem tem o PIN já abre a porta).
+  // Nome do ponto em pSave continua exigindo administrador (exceto na primeira instalação).
+  web.on("/p/scan", HTTP_GET, PORTAL_OPEN(pScan));
+  web.on("/p/wifi", HTTP_POST, PORTAL_OPEN(pWifiStart));
+  web.on("/p/wifi", HTTP_GET, PORTAL_OPEN(pWifiStatus));
+  web.on("/p/save", HTTP_POST, PORTAL_OPEN(pSave));
   web.on("/p/login", HTTP_POST, PORTAL_OPEN(pLogin));
   web.on("/p/adv", HTTP_GET, PORTAL_ONLY(pAdvGet));
   web.on("/p/adv", HTTP_POST, PORTAL_ONLY(pAdvSave));

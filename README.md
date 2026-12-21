@@ -72,7 +72,7 @@ internet ou firmware. Só marque "saída livre instalada" no app depois disso.
 |---|---|
 | Internet ok | App / sistema |
 | Sem internet, Wi-Fi ok | `http://<nome>.local` com o PIN |
-| Roteador desligado | Wi-Fi `VENUE-<nome>` (senha = PIN) → `http://192.168.4.1` |
+| Roteador desligado | Wi-Fi `VENUE-<nome>` (senha = PIN) → `http://192.168.4.1` (abre a porta e troca o Wi-Fi; ajustes avançados pedem a senha de administrador) |
 | Sempre | Botão GPIO2: toque libera, 4 s abre a configuração |
 
 Na queda de internet a porta é liberada após o tempo configurado, a menos que a saída livre
