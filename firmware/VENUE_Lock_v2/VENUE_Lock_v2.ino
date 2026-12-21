@@ -29,7 +29,7 @@ extern "C" {
 #include <user_interface.h>
 }
 
-#define FW_VERSION      "2.6.0"     // mude a cada nova versão antes de exportar o .bin
+#define FW_VERSION      "2.6.1"     // mude a cada nova versão antes de exportar o .bin
 
 // ============================ CONFIGURAÇÃO FIXA ==============================
 // Gravada no firmware: o instalador NÃO vê nem altera. No portal do ESP só
@@ -470,11 +470,20 @@ String applySet(JsonDocument& d) {
   return "";
 }
 
-String startRemoteWifi(const char* s, const char* p) {
+String startRemoteWifi(const char* s, const char* p, bool noTest) {
   if (rwState != RW_IDLE) return "wifi_em_teste";
   size_t ls = strlen(s), lp = strlen(p);
   if (!ls || ls > 32) return "ssid_invalido";
   if (lp && (lp < 8 || lp > 63)) return "senha_invalida";
+  if (noTest) {
+    // Para levar a outro local (ex.: configurado em casa, instalado na loja): a rede nova não
+    // está ao alcance aqui, então só salva e reinicia. Se não conectar lá, abre o Wi-Fi de
+    // emergência (senha = PIN) e o botão de 5 s continua abrindo a configuração.
+    strlcpy(cfg.ssid, s, sizeof(cfg.ssid)); strlcpy(cfg.pass, p, sizeof(cfg.pass)); cfgSave();
+    LOGF("[wifi] painel: \"%s\" salva sem teste, reiniciando", cfg.ssid);
+    restartAt = millis() + 1500;
+    return "";
+  }
   strlcpy(rwSsid, s, sizeof(rwSsid)); strlcpy(rwPass, p, sizeof(rwPass));
   rwState = RW_START; rwStart = millis() + 1500;  // dá tempo do ACK sair antes de largar a rede atual
   return "";
@@ -536,7 +545,7 @@ void handleSigned(const char* p, const char* s) {
     if (a == "status") err = "acao_invalida";
     else if (portalMode) err = "portal_ativo";
     else if (a == "set") err = applySet(d);
-    else if (a == "wifi") err = startRemoteWifi(d["s"] | "", d["p"] | "");
+    else if (a == "wifi") err = startRemoteWifi(d["s"] | "", d["p"] | "", (d["nt"] | 0) != 0);
     else if (a == "scan") { buildScanCache(WiFi.scanNetworks(false, false)); r["nets"] = serialized(scanCache); }
     else if (a == "factory") { factoryPending = true; restartAt = millis() + 1500; }
     else {
@@ -1190,7 +1199,9 @@ void wifiTick() {
     if (mdnsUp) { MDNS.close(); mdnsUp = false; }
     if (!wifiDownSince) wifiDownSince = now ? now : 1;
     if (!apFallback && now - wifiDownSince > WIFI_AP_FALLBACK_MS && strlen(cfg.pin) >= 8) {
-      String ap = String("VENUE-") + mdnsName();
+      // Nome próprio da rede (painel/admin) vale também aqui; senão VENUE-<nome do ponto>
+      String ap = cfg.ap[0] ? String(cfg.ap) : String("VENUE-") + mdnsName();
+      if (ap.length() > 32) ap.remove(32);
       WiFi.setAutoReconnect(false);
       WiFi.disconnect(false);
       buildScanCache(WiFi.scanNetworks(false, false));  // lista de redes pronta antes do AP existir

@@ -569,7 +569,8 @@ function hwSection(d){
     el("div",{class:"section-title"},"Hardware e rede"),
     el("div",{class:"small mut"},note),
     el("label",{class:"f"},"Polaridade do relé"),pol,
-    el("label",{class:"f"},"Nome da rede de configuração (vazio = padrão)"),ap,
+    el("label",{class:"f"},"Nome da rede do dispositivo (configuração e emergência · vazio = padrão)"),ap,
+    el("div",{class:"small mut",style:"margin-top:4px"},`Configuração (botão 5 s, aberta): ${d.ap_name||"VENUE_Lock-"+(d.host||d.uuid)} · Emergência (roteador fora, senha = PIN ${d.pin}): ${d.ap_name||"VENUE-"+(d.host||d.uuid)}`),
     el("button",{type:"button",style:"margin-top:8px",disabled:off||!known,onclick:async e=>{e.currentTarget.disabled=true;
       try{await api("PATCH","/api/devices/"+d.id,{ap_name:ap.value.trim()});toast("Nome da rede salvo: vale na próxima vez que a configuração abrir")}catch(err){toast(err.message)}finally{e.target.disabled=false}}},"Salvar nome da rede"),
     el("label",{class:"f"},"Wi-Fi"),
@@ -582,6 +583,7 @@ function wifiPanel(d,box){
   const pw=el("input",{type:"password",placeholder:"Senha do Wi-Fi (vazia se for aberta)",maxlength:63,autocomplete:"off"});
   const nets=el("div",{class:"small mut",style:"margin-top:8px"},"Toque em Buscar redes para ver o que o ESP enxerga.");
   const msg=el("div",{class:"small",style:"margin-top:8px"});
+  const away=el("input",{type:"checkbox"});
   const scan=async btn=>{btn.disabled=true;nets.textContent="Buscando redes (até 15 s)…";
     try{const r=await api("GET",`/api/devices/${d.id}/scan`);
       nets.replaceChildren(...(r.nets.length?r.nets.map(n=>el("button",{type:"button",class:"full",style:"margin-top:6px;display:flex;justify-content:space-between",
@@ -589,12 +591,15 @@ function wifiPanel(d,box){
     catch(e){nets.textContent=e.message}finally{btn.disabled=false}};
   box.replaceChildren(el("div",{class:"card",style:"margin-top:10px"},
     el("button",{type:"button",class:"full",onclick:e=>scan(e.currentTarget)},"Buscar redes"),nets,ssid,pw,
+    el("label",{class:"check"},away,el("span",{},"Vou levar para outro local (ex.: da casa para a loja) ",el("span",{class:"mut"},"· salva sem testar e desconecta daqui"))),
     el("button",{type:"button",class:"acc full",style:"margin-top:8px",onclick:async e=>{
       const s=ssid.value.trim();if(!s)return(msg.style.color="var(--bad)",msg.textContent="Escolha ou digite a rede");
-      if(!confirm(`Trocar "${d.name}" para a rede "${s}"? Ela fica offline por até 30 s enquanto testa. Se não conectar, volta sozinha para "${d.wifi_ssid||"a rede atual"}".`))return;
+      const nt=away.checked;
+      if(!confirm(nt?`Salvar a rede "${s}" em "${d.name}" SEM TESTAR? Ela desconecta daqui agora e só volta online quando for ligada onde essa rede existe. Se a senha estiver errada, lá abre o Wi-Fi de emergência (senha = PIN) ou use o botão 5 s.`
+        :`Trocar "${d.name}" para a rede "${s}"? Ela fica offline por até 30 s enquanto testa. Se não conectar, volta sozinha para "${d.wifi_ssid||"a rede atual"}".`))return;
       e.currentTarget.disabled=true;
-      try{await api("POST",`/api/devices/${d.id}/wifi`,{ssid:s,pass:pw.value});pw.value="";msg.style.color="var(--ok)";
-        msg.textContent="✓ Enviado. Testando a rede nova: em até 1 min o ponto volta online. O resultado aparece nos Registros (Wi-Fi trocado ou Falha).";}
+      try{await api("POST",`/api/devices/${d.id}/wifi`,{ssid:s,pass:pw.value,no_test:nt});pw.value="";msg.style.color="var(--ok)";
+        msg.textContent=nt?"✓ Salvo. Pode desligar e levar: ao ligar no novo local ele conecta sozinho em \""+s+"\".":"✓ Enviado. Testando a rede nova: em até 1 min o ponto volta online. O resultado aparece nos Registros (Wi-Fi trocado ou Falha).";}
       catch(err){msg.style.color="var(--bad)";msg.textContent="✗ "+err.message}finally{e.target.disabled=false}}},"Trocar Wi-Fi"),msg))}
 
 function copyPanel(d,box){

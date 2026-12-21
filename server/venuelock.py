@@ -43,7 +43,7 @@ except ImportError:
     sys.stderr.write("aiohttp não instalado: pip install 'aiohttp>=3.9'\n")
     sys.exit(2)
 
-VERSION = "3.1.0"
+VERSION = "3.1.1"
 LOG = logging.getLogger("venuelock")
 
 USER_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
@@ -809,10 +809,12 @@ async def h_device_wifi(request: web.Request) -> web.Response:
         raise ValueError("nome da rede: 1 a 32 caracteres")
     if pw and not 8 <= len(pw) <= 63:
         raise ValueError("senha do Wi-Fi: 8 a 63 caracteres (ou vazia para rede aberta)")
-    err, _ = await esp_request(request.app, d, "wifi", {"s": ssid, "p": pw})
+    no_test = bool(b.get("no_test"))
+    err, _ = await esp_request(request.app, d, "wifi", {"s": ssid, "p": pw, **({"nt": 1} if no_test else {})})
     if err:
         raise esp_fail(err)
-    request.app[STORE].event(d["id"], "config", f"app:{u['username']}", f"Wi-Fi: testando {ssid}")
+    request.app[STORE].event(d["id"], "config", f"app:{u['username']}",
+                             f"Wi-Fi: {ssid} salva sem testar (outro local)" if no_test else f"Wi-Fi: testando {ssid}")
     return web.json_response({"ok": True})
 
 
