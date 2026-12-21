@@ -221,6 +221,7 @@ async function cmd(d,a,btn){
   if(btn)btn.disabled=true;
   try{await api("POST",`/api/devices/${d.id}/cmd`,{a});toast(a==="release"?`Liberado por ${d.release_ms/1000} s`:a==="lock"?"Trancado":a==="unlock"?"Destrancado":a==="portal"?"Configuração aberta: conecte em VENUE_Lock-… em até 5 min":"Comando enviado")}
   catch(e){toast(e.message)}finally{if(btn)btn.disabled=false}}
+function fwAtLeast(d,...v){const f=String(d.fw||"0").split(".").map(x=>parseInt(x)||0);for(let i=0;i<3;i++){if((f[i]||0)!==v[i])return(f[i]||0)>v[i]}return true}
 async function releaseFor(d,sel){const m=+sel.value;sel.value="";if(!m)return;
   if(!confirm(`Liberar "${d.name}" por ${m<60?m+" minutos":m/60+" hora(s)"}? Ela tranca sozinha no fim. "Trancar" encerra antes.`))return;
   sel.disabled=true;try{await api("POST",`/api/devices/${d.id}/cmd`,{a:"release",min:m});toast(`Liberada por ${m} min`)}catch(e){toast(e.message)}finally{sel.disabled=false}}
@@ -269,8 +270,8 @@ function homeCard(d){const[s,pc]=stateOf(d);
       el("span",{},d.online?"Online há ":"Visto há ",el("b",{},ago(d.online?d.online_since:d.last_seen))),
       el("span",{},"Liberação ",el("b",{},(d.release_ms/1000)+" s"))),
     el("button",{class:"acc full big",disabled:!d.online||!!d.blocked,onclick:e=>cmd(d,"release",e.currentTarget)},d.blocked?"🚫 Bloqueada":"Liberar porta ("+(d.release_ms/1000)+" s)"),
-    el("select",{style:"margin-top:8px",disabled:!d.online||!!d.blocked,onchange:e=>releaseFor(d,e.currentTarget)},
-      el("option",{value:""},"⏱ Liberar por um tempo…"),[5,15,30,60,120,240].map(m=>el("option",{value:m},m<60?`${m} minutos`:`${m/60} hora${m>60?"s":""}`))),
+    el("select",{style:"margin-top:8px",disabled:!d.online||!!d.blocked||!fwAtLeast(d,2,6,0),onchange:e=>releaseFor(d,e.currentTarget)},
+      el("option",{value:""},fwAtLeast(d,2,6,0)?"⏱ Liberar por um tempo…":"⏱ Liberar por tempo (atualize o firmware)"),[5,15,30,60,120,240].map(m=>el("option",{value:m},m<60?`${m} minutos`:`${m/60} hora${m>60?"s":""}`))),
     el("div",{class:"lockseg"},
       el("button",{class:d.armed?"on-lock":"",disabled:!d.online||!!d.armed,onclick:e=>cmd(d,"lock",e.currentTarget)},"🔒 Trancar"),
       el("button",{class:d.armed?"":"on-unlock",disabled:!d.online||!d.armed||!!d.blocked,onclick:e=>cmd(d,"unlock",e.currentTarget)},"🔓 Destrancar")),

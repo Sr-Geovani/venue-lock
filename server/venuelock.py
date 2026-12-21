@@ -43,7 +43,7 @@ except ImportError:
     sys.stderr.write("aiohttp não instalado: pip install 'aiohttp>=3.9'\n")
     sys.exit(2)
 
-VERSION = "3.1.1"
+VERSION = "3.1.2"
 LOG = logging.getLogger("venuelock")
 
 USER_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
@@ -780,6 +780,9 @@ async def h_cmd(request: web.Request) -> web.Response:
         mins = int(b["min"])
         if a != "release" or not 1 <= mins <= 240:
             raise ValueError("min: só para liberar, de 1 a 240")
+        if ver_tuple(d.get("fw")) < (2, 6, 0):
+            # firmware antigo confirma o comando mas ignora o tempo (liberaria só pelo tempo padrão)
+            raise fail(web.HTTPConflict, "liberar por tempo precisa do firmware 2.6.0 ou mais novo (Atualizar fw)")
         extra, detail = {"ms": mins * 60000}, f"por {mins} min"
     err = await send_cmd(request.app, d, a, f"app:{u['username']}", detail, extra)
     if err == "offline":

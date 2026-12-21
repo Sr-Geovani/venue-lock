@@ -29,7 +29,7 @@ extern "C" {
 #include <user_interface.h>
 }
 
-#define FW_VERSION      "2.6.2"     // mude a cada nova versão antes de exportar o .bin
+#define FW_VERSION      "2.6.3"     // mude a cada nova versão antes de exportar o .bin
 
 // ============================ CONFIGURAÇÃO FIXA ==============================
 // Gravada no firmware: o instalador NÃO vê nem altera. No portal do ESP só
@@ -138,7 +138,8 @@ bool pulseActive = false;
 uint32_t pulseStart = 0;
 uint32_t pulseMs = 0;        // duração da liberação em andamento
 uint32_t nextPulseMs = 0;    // "liberar por X min" pedido pelo painel (0 = tempo padrão)
-bool factoryPending = false; // reset de fábrica pedido pelo painel: aplica antes de reiniciar
+bool factoryPending = false;
+String scanCache;           // lista de redes (portal, emergência e pedido do painel) // reset de fábrica pedido pelo painel: aplica antes de reiniciar
 
 // Troca de Wi-Fi pelo painel: testa a rede nova e volta sozinho para a antiga se não conectar
 enum RwState : uint8_t { RW_IDLE, RW_START, RW_TRY };
@@ -864,7 +865,6 @@ void pInfo() {
 
 // Lista de redes guardada: a busca é feita ANTES de abrir o AP, assim o canal não fica
 // pulando enquanto o celular conecta (era o que impedia a janela de login de abrir sozinha).
-String scanCache;
 
 void buildScanCache(int n) {
   // ordena por sinal e remove duplicadas (mesma rede em vários roteadores/repetidores)
