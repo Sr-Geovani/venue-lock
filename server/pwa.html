@@ -256,7 +256,7 @@ const EV={
   portal_bloq:["Portal bloqueado (senha errada)","!","bad"],pin_bloq:["Acesso local bloqueado (PIN errado)","!","bad"],wifi_config:["Wi-Fi alterado","📶","info"],created:["Cadastrado","＋","info"],
   wifi_ok:["Wi-Fi trocado pelo painel","📶","ok"],wifi_falha:["Falha ao trocar Wi-Fi (voltou para a rede anterior)","📶","bad"],factory:["Reset de fábrica","⟲","bad"],pico:["Reiniciou logo após acionar (possível pico do ímã)","⚡","bad"],loop:["Reiniciando em looping","🔁","bad"],
   wifi_caiu:["Wi-Fi caiu e voltou","📶","warn"],sinal_fraco:["Sinal de Wi-Fi fraco","📶","bad"],wifi_instavel:["Wi-Fi instável","📶","bad"],
-  tensao:["Fonte com tensão baixa","🔋","bad"],ota_pausada:["Atualização pausada","⏸","bad"]};
+  tensao:["Fonte com tensão baixa","🔋","bad"],secret_trocado:["Secret da conta trocado","🔐","bad"],ota_pausada:["Atualização pausada","⏸","bad"]};
 function evInfo(e){const b=EV[e.kind]||[e.kind,"•","mut"];let tone=b[2],detail=e.detail||"";
   if(/^recusado|sem confirmação|falha/i.test(detail)){tone="bad"}
   if(detail==="ok")detail="";
@@ -348,8 +348,50 @@ function devRow(d){const[s,,dc]=stateOf(d);
     d.egress_ok?null:el("span",{class:"pill p-warn",title:"Saída livre por hardware não confirmada"},"saída"),
     el("span",{class:"chev"},"›"))}
 
+function secretCard(){
+  const n=ME.esp_count||0;
+  const reveal=el("div",{style:"margin-top:10px"});
+  const showReveal=()=>{
+    const pw=el("input",{type:"password",placeholder:"Sua senha do app",autocomplete:"current-password"});
+    const go=el("button",{type:"button",class:"acc"},"Mostrar");
+    go.onclick=async()=>{go.disabled=true;try{const r=await api("POST","/api/me/secret/reveal",{password:pw.value});
+        const box=el("input",{readonly:true,value:r.secret,style:"font-family:ui-monospace,Menlo,monospace",onclick:e=>e.target.select()});
+        let left=60;const t=el("span",{class:"small mut"},"");
+        const tick=setInterval(()=>{left--;t.textContent=` · some em ${left} s`;if(left<=0){clearInterval(tick);reveal.replaceChildren()}},1000);
+        reveal.replaceChildren(box,el("div",{class:"row",style:"margin-top:6px;align-items:center"},
+          el("button",{type:"button",class:"acc",onclick:()=>copy(r.secret)},"Copiar"),
+          el("button",{type:"button",onclick:()=>{clearInterval(tick);reveal.replaceChildren()}},"Esconder"),t));
+      }catch(e){toast(e.message);go.disabled=false}};
+    reveal.replaceChildren(el("label",{class:"f"},"Confirme sua senha para ver o secret"),pw,el("div",{class:"row",style:"margin-top:6px"},go,
+      el("button",{type:"button",onclick:()=>reveal.replaceChildren()},"Cancelar")));pw.focus()};
+  // Zona de perigo: troca do secret
+  const PHRASE="TROCAR O SECRET";
+  const reason=el("textarea",{rows:3,maxlength:300,placeholder:"Ex.: o secret foi enviado por engano num grupo de WhatsApp em 21/12"});
+  const phrase=el("input",{autocapitalize:"characters",autocomplete:"off",spellcheck:false});
+  const pw2=el("input",{type:"password",placeholder:"Sua senha do app",autocomplete:"current-password"});
+  const btn=el("button",{type:"button",class:"bad full",disabled:true,style:"margin-top:10px"},`Trocar o secret e desligar ${n} ESP(s)`);
+  const chk=()=>{btn.disabled=!(reason.value.trim().length>=15&&phrase.value.trim().toUpperCase()===PHRASE&&pw2.value)};
+  [reason,phrase,pw2].forEach(x=>x.addEventListener("input",chk));
+  btn.onclick=async()=>{if(!confirm(`ÚLTIMA CONFIRMAÇÃO\n\n${n} ESP(s) vão parar de conectar AGORA e só voltam regravados por USB, um por um, no local.\n\nTrocar o secret?`))return;
+    btn.disabled=true;try{const r=await api("POST","/api/me/secret",{password:pw2.value,reason:reason.value,confirm:phrase.value});
+      ME.secret_hint=r.secret_hint;toast(`Secret trocado. ${r.esp_count} ESP(s) desconectados: regrave por USB.`);render()}catch(e){toast(e.message);chk()}};
+  return el("div",{class:"card"},el("b",{},"🔐 Secret do ESP"),
+    el("p",{class:"small mut"},"Senha que cada ESP usa para provar que é seu. Fica gravada dentro do firmware de todas as travas."),
+    el("code",{},ME.secret_hint||"—"),
+    el("div",{class:"row",style:"margin-top:10px"},el("button",{type:"button",onclick:showReveal},"Ver e copiar")),
+    reveal,
+    el("details",{style:"margin-top:16px;border:1px solid var(--bad);border-radius:12px;padding:10px 12px"},
+      el("summary",{style:"color:var(--bad);font-weight:600"},"⚠ Zona de perigo: trocar o secret"),
+      el("div",{class:"small",style:"margin:10px 0;line-height:1.5"},
+        el("b",{style:"color:var(--bad)"},"NÃO MEXA AQUI sem necessidade."),
+        el("p",{},`Trocar o secret desliga na hora TODAS as ${n} trava(s) desta conta. Elas não aceitam mais comandos, não atualizam pelo ar e não voltam sozinhas: cada ESP precisa ser regravado por USB, no local, um por um.`),
+        el("p",{},"Só troque se o secret vazou (alguém de fora viu ou recebeu). Esquecer, trocar de celular ou trocar de funcionário NÃO são motivos."),
+        el("p",{},"A troca fica registrada com seu usuário e o motivo em todas as travas, e os administradores são avisados no Telegram.")),
+      el("label",{class:"f"},"Motivo (mínimo 15 caracteres)"),reason,
+      el("label",{class:"f"},`Digite ${PHRASE}`),phrase,
+      el("label",{class:"f"},"Sua senha"),pw2,btn));
+}
 function acct(){
-  const masked=ME.secret?ME.secret.slice(0,4)+"…"+ME.secret.slice(-4):"";
   const pw=el("form",{class:"card"},el("b",{},"Alterar senha"),el("label",{class:"f"},"Senha atual"),el("input",{name:"old",type:"password",required:true}),
     el("label",{class:"f"},"Nova senha"),el("input",{name:"new",type:"password",minlength:6,required:true}),el("button",{class:"acc full",style:"margin-top:12px"},"Salvar senha"));
   pw.onsubmit=async e=>{e.preventDefault();const F=new FormData(pw);try{await api("POST","/api/me/password",{old:F.get("old"),new:F.get("new")});pw.reset();toast("Senha alterada")}catch(err){toast(err.message)}};
@@ -359,10 +401,7 @@ function acct(){
       el("span",{class:"pill "+(ws&&ws.readyState===1?"p-ok":"p-warn")},ws&&ws.readyState===1?"tempo real":"reconectando")),
     pw,
     MGR()?el("div",{class:"section-title"},"Dispositivos"):null,
-    !MGR()?null:el("div",{class:"card"},el("b",{},"Secret do ESP"),el("p",{class:"small mut"},"Fica gravado no firmware. Trocar exige regravar todos os ESPs por USB."),
-      el("code",{},masked),el("div",{class:"row",style:"margin-top:10px"},
-        el("button",{onclick:()=>copy(ME.secret)},"Copiar"),
-        el("button",{class:"bad",onclick:async()=>{if(!confirm("Gerar novo secret? TODOS os ESPs param de conectar até serem regravados por USB. Só faça isso se o secret vazou."))return;try{ME.secret=(await api("POST","/api/me/secret")).secret;render();toast("Novo secret gerado")}catch(e){toast(e.message)}}},"Gerar novo")))];
+    !MGR()?null:secretCard()];
   if(ME.is_admin)out.push(fwCard());
   out.push(el("button",{class:"bad full big",style:"margin-top:18px",onclick:logout},"Sair da conta"));
   return out}

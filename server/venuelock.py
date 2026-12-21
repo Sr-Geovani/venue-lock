@@ -45,7 +45,7 @@ except ImportError:
     sys.stderr.write("aiohttp não instalado: pip install 'aiohttp>=3.9'\n")
     sys.exit(2)
 
-VERSION = "3.2.1"
+VERSION = "3.2.2"
 LOG = logging.getLogger("venuelock")
 
 USER_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
@@ -561,8 +561,33 @@ async def h_logout(request: web.Request) -> web.Response:
 async def h_me(request: web.Request) -> web.Response:
     u = current_user(request)
     r = role_of(u)
+    # O secret não vai inteiro para o app: só as pontas, para reconhecer. Copiar exige a senha.
+    sec = None if r == "operator" else u["secret"]
+    n_esp = request.app[STORE].one("SELECT COUNT(*) n FROM devices WHERE user_id=?", (u["id"],))["n"]
     return web.json_response({"username": u["username"], "is_admin": r == "admin", "role": r,
-                              "secret": None if r == "operator" else u["secret"]})
+                              "secret_hint": f"{sec[:4]}…{sec[-4:]}" if sec else None, "esp_count": n_esp})
+
+
+def secret_guard(request: web.Request, u: dict, pw: str) -> None:
+    """Senha da conta, com limite de 5 erros em 15 min por usuário (também bloqueia por IP)."""
+    fails: dict = request.app[FAILS]
+    key, now = f"secret:{u['id']}", time.time()
+    fails[key] = [t for t in fails.get(key, []) if now - t < 900]
+    if len(fails[key]) >= 5:
+        raise fail(web.HTTPTooManyRequests, "muitas senhas erradas: aguarde 15 minutos")
+    if not check_pw(pw, u["pw_hash"]):
+        fails[key].append(now)
+        LOG.warning("secret: senha errada de %s (%s)", u["username"], client_ip(request))
+        raise fail(web.HTTPForbidden, "senha incorreta")
+    fails.pop(key, None)
+
+
+async def h_secret_reveal(request: web.Request) -> web.Response:
+    u = require_manager(request)
+    b = await body_json(request)
+    secret_guard(request, u, str(b.get("password", "")))
+    LOG.warning("secret de %s copiado no app de %s", u["username"], client_ip(request))
+    return web.json_response({"secret": u["secret"]})
 
 
 async def h_password(request: web.Request) -> web.Response:
@@ -574,17 +599,37 @@ async def h_password(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
+SECRET_CONFIRM = "TROCAR O SECRET"
+
+
 async def h_rotate_secret(request: web.Request) -> web.Response:
+    """Troca o secret: TODOS os ESPs da conta param até serem regravados por USB.
+    Exige a senha, um motivo escrito e a frase de confirmação; fica registrado e avisa no Telegram."""
     u = require_manager(request)
+    b = await body_json(request)
+    reason = " ".join(str(b.get("reason", "")).split())
+    if str(b.get("confirm", "")).strip().upper() != SECRET_CONFIRM:
+        raise ValueError(f'digite exatamente "{SECRET_CONFIRM}" para confirmar')
+    if len(reason) < 15:
+        raise ValueError("escreva o motivo da troca (mínimo 15 caracteres)")
+    secret_guard(request, u, str(b.get("password", "")))
+    st = request.app[STORE]
+    devs = st.q("SELECT * FROM devices WHERE user_id=?", (u["id"],))
     sec = secrets.token_urlsafe(30)
-    request.app[STORE].x("UPDATE users SET secret=? WHERE id=?", (sec, u["id"]))
+    st.x("UPDATE users SET secret=? WHERE id=?", (sec, u["id"]))
+    for d in devs:
+        st.event(d["id"], "secret_trocado", f"app:{u['username']}", f"motivo: {reason[:200]}")
+    await notify(request.app, None, "secret",
+                 f"🔐 <b>Secret da conta {html_esc(u['username'])} TROCADO</b> por {html_esc(u['username'])} "
+                 f"({html_esc(client_ip(request))}).\nMotivo: {html_esc(reason[:300])}\n"
+                 f"{len(devs)} ESP(s) param de conectar até serem regravados por USB.")
     hub = request.app[HUB]
     for d in request.app[STORE].q("SELECT id FROM devices WHERE user_id=?", (u["id"],)):
         c = hub.conns.get(d["id"])
         if c:
             await c.ws.close(code=4004, message=b"secret rotacionado")
-    LOG.warning("secret rotacionado para %s", u["username"])
-    return web.json_response({"secret": sec})
+    LOG.warning("SECRET TROCADO para %s por %s: %s", u["username"], client_ip(request), reason)
+    return web.json_response({"secret_hint": f"{sec[:4]}…{sec[-4:]}", "esp_count": len(devs)})
 
 
 def user_view(st: Store, u: dict) -> dict:
@@ -2206,6 +2251,7 @@ def build_app(store: Store, fwdir: str) -> web.Application:
     r.add_get("/api/me", h_me)
     r.add_post("/api/me/password", h_password)
     r.add_post("/api/me/secret", h_rotate_secret)
+    r.add_post("/api/me/secret/reveal", h_secret_reveal)
     r.add_route("GET", "/api/users", h_users)
     r.add_route("POST", "/api/users", h_users)
     r.add_get("/api/devices", h_devices)
