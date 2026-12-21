@@ -43,7 +43,7 @@ except ImportError:
     sys.stderr.write("aiohttp não instalado: pip install 'aiohttp>=3.9'\n")
     sys.exit(2)
 
-VERSION = "3.0.4"
+VERSION = "3.0.5"
 LOG = logging.getLogger("venuelock")
 
 USER_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
@@ -1028,7 +1028,7 @@ async def h_device_ota(request: web.Request) -> web.Response:
 
 # Categorias do log (filtro do app)
 EVENT_CATS = {
-    "acesso": ("release", "lock", "unlock", "ignorado"),
+    "acesso": ("release", "relock", "lock", "unlock", "ignorado"),
     "conexao": ("online", "offline", "srv_off", "queda_libera", "queda_fim", "ap_emerg", "boot"),
 }
 

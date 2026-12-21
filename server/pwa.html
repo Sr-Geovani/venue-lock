@@ -186,10 +186,10 @@ function range(p){const s=new Date();s.setHours(0,0,0,0);const day=s.getTime()/1
 function qs(o){return Object.entries(o).filter(([,v])=>v!==undefined&&v!==null&&v!=="").map(([k,v])=>k+"="+encodeURIComponent(v)).join("&")}
 
 /* tradução dos eventos */
-const SRC={"sistema":"Sistema","servidor":"Servidor","painel":"Painel","esp":"Dispositivo","esp:botao":"Botão físico","esp:local":"Acesso local (Wi-Fi)","esp:ap":"Wi-Fi de emergência","esp:esp":"Dispositivo","esp:portal":"Portal do dispositivo"};
+const SRC={"sistema":"Sistema","servidor":"Servidor","painel":"Painel","esp":"Dispositivo","esp:botao":"Botão físico","esp:local":"Acesso local (Wi-Fi)","esp:ap":"Wi-Fi de emergência","esp:esp":"Dispositivo","esp:portal":"Portal do dispositivo","esp:auto":"Automático"};
 function srcName(s){if(!s)return"";if(s.startsWith("app:"))return"App · "+s.slice(4);return SRC[s]||s}
 const EV={
-  release:["Porta liberada","🔓","ok"],lock:["Trancado","🔒","info"],unlock:["Destrancado (fica aberto)","🔓","warn"],
+  release:["Porta liberada","🔓","ok"],relock:["Trancou de novo","🔒","info"],lock:["Trancado","🔒","info"],unlock:["Destrancado (fica aberto)","🔓","warn"],
   ignorado:["Comando do sistema ignorado","⤫","warn"],online:["Conectou","●","ok"],offline:["Desconectou","○","bad"],
   srv_off:["Perdeu o servidor","○","bad"],queda_libera:["Liberou por queda de internet","⚠","warn"],queda_fim:["Internet voltou","●","ok"],
   ap_emerg:["Wi-Fi de emergência aberto","📶","warn"],boot:["Dispositivo ligou","⏻","mut"],registrado:["Cadastrado","＋","info"],

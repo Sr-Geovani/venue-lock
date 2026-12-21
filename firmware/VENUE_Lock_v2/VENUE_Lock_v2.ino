@@ -29,7 +29,7 @@ extern "C" {
 #include <user_interface.h>
 }
 
-#define FW_VERSION      "2.5.5"     // mude a cada nova versão antes de exportar o .bin
+#define FW_VERSION      "2.5.6"     // mude a cada nova versão antes de exportar o .bin
 
 // ============================ CONFIGURAÇÃO FIXA ==============================
 // Gravada no firmware: o instalador NÃO vê nem altera. No portal do ESP só
@@ -1278,6 +1278,10 @@ void loop() {
   if (pulseActive && millis() - pulseStart >= cfg.releaseMs) {  // millis() atual: o comando pode ter chegado depois de 'now'
     pulseActive = false;
     applyRelay();
+    if (relayOn) {  // só registra se voltou a trancar de fato (não no modo destrancado/queda)
+      char d[16]; snprintf(d, sizeof(d), "após %us", (unsigned)((cfg.releaseMs + 500) / 1000));
+      logEvent("relock", "auto", d);
+    }
   }
   if (restartAt && (int32_t)(now - restartAt) >= 0) {
     LOGF("[boot] reiniciando");
