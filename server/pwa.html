@@ -562,14 +562,15 @@ function hwSection(d){
   const pol=el("select",{disabled:off||!known,onchange:async e=>{const v=+e.target.value;
       if(!confirm(`Mudar a polaridade do relé de "${d.name}"? A fechadura muda na hora: confira se ficou TRANCADA e, se não, volte a opção.`)){e.target.value=d.active_high;return}
       try{await api("PATCH","/api/devices/"+d.id,{active_high:v});toast("Polaridade alterada")}catch(err){e.target.value=d.active_high;toast(err.message)}}},
-    el("option",{value:1,selected:d.active_high===1},"Ativo em nível ALTO (padrão ESP-01S Relay)"),
-    el("option",{value:0,selected:d.active_high===0},"Ativo em nível BAIXO (invertido)"));
+    el("option",{value:0,selected:d.active_high===0},"Ativo em nível BAIXO (padrão dos nossos módulos)"),
+    el("option",{value:1,selected:d.active_high===1},"Ativo em nível ALTO"));
   const ap=el("input",{value:d.ap_name||"",maxlength:32,placeholder:"VENUE_Lock-"+(d.host||d.uuid),disabled:off||!known});
   const wbox=el("div",{});
   return el("div",{},
     el("div",{class:"section-title"},"Hardware e rede"),
     el("div",{class:"small mut"},note),
     el("label",{class:"f"},"Polaridade do relé"),pol,
+    el("div",{class:"small mut",style:"margin-top:4px"},"Certo: com \"Trancado\" no app, LED do relé ACESO e ímã segurando (fechadura no contato NO)."),
     el("label",{class:"f"},"Nome da rede do dispositivo (configuração e emergência · vazio = padrão)"),ap,
     el("div",{class:"small mut",style:"margin-top:4px"},`Configuração (botão 5 s, aberta): ${d.ap_name||"VENUE_Lock-"+(d.host||d.uuid)} · Emergência (roteador fora, senha = PIN ${d.pin}): ${d.ap_name||"VENUE-"+(d.host||d.uuid)}`),
     el("button",{type:"button",style:"margin-top:8px",disabled:off||!known,onclick:async e=>{e.currentTarget.disabled=true;

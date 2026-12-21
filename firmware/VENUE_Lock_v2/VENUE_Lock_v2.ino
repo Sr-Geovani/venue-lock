@@ -29,7 +29,7 @@ extern "C" {
 #include <user_interface.h>
 }
 
-#define FW_VERSION      "2.6.3"     // mude a cada nova versão antes de exportar o .bin
+#define FW_VERSION      "2.6.4"     // mude a cada nova versão antes de exportar o .bin
 
 // ============================ CONFIGURAÇÃO FIXA ==============================
 // Gravada no firmware: o instalador NÃO vê nem altera. No portal do ESP só
@@ -40,7 +40,8 @@ extern "C" {
 #define VL_ACCOUNT_USER   "venue"
 #define VL_ACCOUNT_SECRET "COLE_O_SECRET_AQUI"
 #define VL_ADMIN_PASSWORD "TROQUE_ESTA_SENHA"   // senha para abrir a configuração no ESP (mín. 8)
-#define RELAY_ACTIVE_HIGH 1          // padrão de fábrica; ajustável no portal (Configurações avançadas)
+#define RELAY_ACTIVE_HIGH 0          // padrão de fábrica: os módulos ESP-01S Relay usados acionam com nível BAIXO.
+                                     // Ajustável no painel (Hardware e rede) e no portal. Teste: "Trancado" = LED aceso.
 static_assert(sizeof(VL_ACCOUNT_SECRET) - 1 >= 20,
               "Cole o secret da conta em VL_ACCOUNT_SECRET (app VENUE -> Conta -> Secret do ESP)");
 // =============================================================================
@@ -768,7 +769,7 @@ button{font-weight:600}.a{background:#1d3a35;color:#4fd1b5}.d{background:#3a1f22
 <div id="vAdv" class="c h"><b>Configurações avançadas</b>
 <label>Nome do ponto</label><input id="aUuid" autocapitalize="none" maxlength="32">
 <label>Nome da rede de configuração (vazio = padrão; vale na próxima vez que abrir)</label><input id="aAp" autocapitalize="none" maxlength="32">
-<label>Polaridade do relé</label><select id="aAh"><option value="1">Ativo em nível ALTO (padrão ESP-01S Relay)</option><option value="0">Ativo em nível BAIXO</option></select>
+<label>Polaridade do relé</label><select id="aAh"><option value="0">Ativo em nível BAIXO (padrão dos nossos módulos)</option><option value="1">Ativo em nível ALTO</option></select>
 <button onclick="relayTest()">Testar relé (1,5 s)</button>
 <label>Tempo de liberação (ms)</label><input id="aRel" type="number" min="1000" max="60000">
 <label>Na queda de internet</label><select id="aPol"><option value="release">Liberar a porta após o tempo abaixo</option><option value="hold">Manter trancado (exige saída livre)</option></select>

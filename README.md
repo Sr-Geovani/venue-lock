@@ -66,6 +66,17 @@ Eletroímã energizado = trancado. Ligue no contato **NA** do relé, com **botã
 **quebra-vidro NF em série** na alimentação do eletroímã: a saída funciona mesmo sem ESP,
 internet ou firmware. Só marque "saída livre instalada" no app depois disso.
 
+Ligação no módulo ESP-01S Relay:
+
+```
+5V ──► COM ──[relé]──► NO ──► botão de saída NF ──► vermelho (+) ELETROÍMÃ preto (−) ──► GND
+```
+
+- Diodo 1N4007 direto nos fios do ímã (faixa no vermelho +), se a fechadura não tiver um interno:
+  evita que o pico ao soltar o ímã reinicie o ESP. Fonte de pelo menos 2 A.
+- Polaridade padrão do firmware: **Ativo BAIXO** (os nossos módulos). Teste: com "Trancado" no
+  app, o LED do relé fica aceso e o ímã segura. Se não, troque em Ajustes → Hardware e rede.
+
 ## Funcionamento sem internet
 
 | Situação | Como comandar |
