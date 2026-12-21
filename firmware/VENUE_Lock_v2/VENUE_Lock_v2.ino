@@ -29,7 +29,7 @@ extern "C" {
 #include <user_interface.h>
 }
 
-#define FW_VERSION      "2.5.4"     // mude a cada nova versão antes de exportar o .bin
+#define FW_VERSION      "2.5.5"     // mude a cada nova versão antes de exportar o .bin
 
 // ============================ CONFIGURAÇÃO FIXA ==============================
 // Gravada no firmware: o instalador NÃO vê nem altera. No portal do ESP só
@@ -51,7 +51,8 @@ static_assert(sizeof(VL_ACCOUNT_SECRET) - 1 >= 20,
 #define SERIAL_DEBUG    1   // a VPS compila com 0: firmware menor e mais memória livre (diagnóstico vai pelos Registros)
 #endif
 
-static const uint32_t CFG_MAGIC          = 0x564C4B33;  // "VLK3"
+static const uint32_t CFG_MAGIC          = 0x564C4B34;  // "VLK4" (VLK3 é migrado no boot)
+static const uint32_t CFG_MAGIC_V3       = 0x564C4B33;  // "VLK3"
 static const uint32_t WIFI_AP_FALLBACK_MS= 60000;       // roteador fora > 60 s abre AP de emergência
 static const uint32_t AP_IDLE_CLOSE_MS   = 30000;       // AP fecha 30 s após Wi-Fi voltar e sem clientes
 static const uint32_t PORTAL_IDLE_MS     = 300000;      // portal de configuração: 5 min sem uso
@@ -80,19 +81,27 @@ struct Config {
   char ssid[33], pass[65], host[64];
   uint16_t port;
   char user[33], secret[65], uuid[33], name[33], pin[17];
+  char ap[33];            // nome da rede de configuração (vazio = VENUE_Lock-<nome> ou código do chip)
   uint8_t policy, armed, activeHigh, egress;
   uint16_t graceS, releaseMs;
   uint8_t lcfgDirty;      // ajuste feito no portal local ainda não enviado ao servidor
-  uint8_t blocked;        // modo bloqueado: recusa abrir (ocupa um byte de alinhamento: layout e CRC não mudam)
+  uint8_t blocked;        // modo bloqueado: recusa abrir
   uint32_t crc;
 } cfg;
 
-// Nome da rede de configuração escolhido no admin do portal. Fica numa área própria da EEPROM
-// (depois do Config): o layout antigo não muda e os ESPs instalados não perdem a configuração.
-static const uint32_t AP_MAGIC = 0x50414C56;  // "VLAP"
-static const int AP_ADDR = 400;
-struct ApCfg { uint32_t magic; char ap[33]; uint32_t crc; } apCfg;
-static_assert(sizeof(Config) <= AP_ADDR && AP_ADDR + sizeof(ApCfg) <= 512, "EEPROM: Config e ApCfg se sobrepõem");
+// Layout anterior (firmware até 2.5.3): só para migrar no primeiro boot sem perder Wi-Fi e ajustes
+struct ConfigV3 {
+  uint32_t magic;
+  char ssid[33], pass[65], host[64];
+  uint16_t port;
+  char user[33], secret[65], uuid[33], name[33], pin[17];
+  uint8_t policy, armed, activeHigh, egress;
+  uint16_t graceS, releaseMs;
+  uint8_t lcfgDirty, blocked;
+  uint32_t crc;
+};
+static_assert(sizeof(Config) <= 512, "Config maior que a EEPROM reservada");
+static_assert(sizeof(ConfigV3) == 364, "ConfigV3 precisa ser idêntico ao layout gravado pelo firmware 2.5.3");
 
 struct Ev { uint32_t at; char k[14]; char src[8]; char d[56]; };
 static const uint8_t EVQ = 24;
@@ -288,19 +297,6 @@ void cfgSave() {
   if (!EEPROM.commit()) LOGF("[cfg] ERRO ao gravar EEPROM");
 }
 
-void apSave() {
-  apCfg.magic = AP_MAGIC;
-  apCfg.crc = cfgCrc((const uint8_t*)&apCfg, offsetof(ApCfg, crc));
-  EEPROM.put(AP_ADDR, apCfg);
-  if (!EEPROM.commit()) LOGF("[cfg] ERRO ao gravar EEPROM (rede)");
-}
-
-void apLoad() {
-  EEPROM.get(AP_ADDR, apCfg);
-  if (apCfg.magic != AP_MAGIC || apCfg.crc != cfgCrc((const uint8_t*)&apCfg, offsetof(ApCfg, crc))) memset(&apCfg, 0, sizeof(apCfg));
-  apCfg.ap[32] = 0;
-}
-
 // Padrão: ESP configurado usa o nome do ponto; ESP novo usa o código do chip (único)
 String apDefaultName() {
   String n = provisioned() ? String("VENUE_Lock-") + mdnsName() : String("VENUE_Lock-") + String(ESP.getChipId(), HEX);
@@ -308,17 +304,35 @@ String apDefaultName() {
   return n;
 }
 
-String setupApName() { return apCfg.ap[0] ? String(apCfg.ap) : apDefaultName(); }
+String setupApName() { return cfg.ap[0] ? String(cfg.ap) : apDefaultName(); }
+
+// Converte a configuração do firmware anterior (VLK3) para o layout atual. true se migrou.
+bool cfgMigrateV3() {
+  ConfigV3 o;
+  EEPROM.get(0, o);
+  if (o.magic != CFG_MAGIC_V3 || o.crc != cfgCrc((const uint8_t*)&o, offsetof(ConfigV3, crc))) return false;
+  cfgDefaults();
+  memcpy(cfg.ssid, o.ssid, sizeof(cfg.ssid)); memcpy(cfg.pass, o.pass, sizeof(cfg.pass));
+  memcpy(cfg.host, o.host, sizeof(cfg.host)); cfg.port = o.port;
+  memcpy(cfg.user, o.user, sizeof(cfg.user)); memcpy(cfg.secret, o.secret, sizeof(cfg.secret));
+  memcpy(cfg.uuid, o.uuid, sizeof(cfg.uuid)); memcpy(cfg.name, o.name, sizeof(cfg.name));
+  memcpy(cfg.pin, o.pin, sizeof(cfg.pin));
+  cfg.policy = o.policy; cfg.armed = o.armed; cfg.activeHigh = o.activeHigh; cfg.egress = o.egress;
+  cfg.graceS = o.graceS; cfg.releaseMs = o.releaseMs; cfg.lcfgDirty = o.lcfgDirty; cfg.blocked = o.blocked;
+  cfgSave();
+  LOGF("[cfg] configuração VLK3 migrada para VLK4");
+  return true;
+}
 
 void cfgLoad() {
   EEPROM.get(0, cfg);
-  if (cfg.magic != CFG_MAGIC || cfg.crc != cfgCrc((const uint8_t*)&cfg, offsetof(Config, crc))) {
+  if ((cfg.magic != CFG_MAGIC || cfg.crc != cfgCrc((const uint8_t*)&cfg, offsetof(Config, crc))) && !cfgMigrateV3()) {
     LOGF("[cfg] EEPROM vazia/corrompida: padrões de fábrica");
     cfgDefaults();
     cfgSave();
   }
   cfg.ssid[32] = cfg.pass[64] = cfg.host[63] = cfg.user[32] = cfg.secret[64] = 0;
-  cfg.uuid[32] = cfg.name[32] = cfg.pin[16] = 0;
+  cfg.uuid[32] = cfg.name[32] = cfg.pin[16] = cfg.ap[32] = 0;
   if (cfg.graceS < 10) cfg.graceS = 60;
   if (cfg.releaseMs < 1000 || cfg.releaseMs > 60000) cfg.releaseMs = 5000;
   // Servidor, conta, secret e polaridade vêm sempre do firmware (não editáveis no campo)
@@ -907,7 +921,7 @@ void pAdvGet() {
   d["uuid"] = cfg.uuid; d["ah"] = cfg.activeHigh; d["rel"] = cfg.releaseMs;
   d["pol"] = cfg.policy == POLICY_HOLD ? "hold" : "release"; d["grace"] = cfg.graceS;
   d["eg"] = cfg.egress; d["pin"] = cfg.pin;
-  d["ap"] = apCfg.ap; d["apdef"] = apDefaultName();
+  d["ap"] = cfg.ap; d["apdef"] = apDefaultName();
   jsonReply(200, d);
 }
 
@@ -927,7 +941,7 @@ void pAdvSave() {
   if (ap.length() > 32) return jsonErr(400, "Nome da rede: maximo 32 caracteres");
   for (size_t i = 0; i < ap.length(); i++)
     if (ap[i] < 0x20 || ap[i] > 0x7e) return jsonErr(400, "Nome da rede: use letras sem acento, numeros, espaco, _ ou -");
-  if (web.hasArg("ap") && strcmp(apCfg.ap, ap.c_str())) { strlcpy(apCfg.ap, ap.c_str(), sizeof(apCfg.ap)); apSave(); }
+  if (web.hasArg("ap")) strlcpy(cfg.ap, ap.c_str(), sizeof(cfg.ap));
   if (strcmp(cfg.uuid, uuid.c_str())) {
     strlcpy(cfg.uuid, uuid.c_str(), sizeof(cfg.uuid));
     strlcpy(cfg.name, cfg.uuid, sizeof(cfg.name));
@@ -957,7 +971,6 @@ void pFactory() {
   portalActivity = millis();
   if (!requireAdmin()) return;
   cfgDefaults(); cfgSave();
-  memset(&apCfg, 0, sizeof(apCfg)); apSave();
   LOGF("[portal] reset de fábrica");
   jsonOk();
   restartAt = millis() + 1200;
@@ -1215,7 +1228,6 @@ void runOta() {
 void setup() {
   EEPROM.begin(512);
   cfgLoad();
-  apLoad();
   // Relé no estado salvo ANTES de qualquer outra coisa: queda de energia não destranca
   // por mais tempo que o boot (~100 ms) e não destranca se estava trancado.
   relayOn = !cfg.armed;  // força applyRelay a escrever o pino
