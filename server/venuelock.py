@@ -43,7 +43,7 @@ except ImportError:
     sys.stderr.write("aiohttp não instalado: pip install 'aiohttp>=3.9'\n")
     sys.exit(2)
 
-VERSION = "3.0.0"
+VERSION = "3.0.1"
 LOG = logging.getLogger("venuelock")
 
 USER_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
@@ -784,6 +784,26 @@ def blynk_device(request: web.Request) -> dict | None:
     return request.app[STORE].device_by_api_token(tok) if tok else None
 
 
+SYS_DEDUP = web.AppKey("sys_dedup", dict)
+SYS_DEDUP_S = 3.0
+
+
+async def release_once(app: web.Application, d: dict, raw: str) -> str:
+    """O sistema às vezes manda a mesma liberação 2x no mesmo segundo: junta numa só.
+    Pedido repetido em até SYS_DEDUP_S recebe o resultado do primeiro, sem novo comando nem novo registro."""
+    pend = app[SYS_DEDUP]
+    now = time.monotonic()
+    for k in [k for k, (t, _) in pend.items() if now - t > SYS_DEDUP_S]:
+        pend.pop(k, None)
+    hit = pend.get(d["id"])
+    if hit is not None:
+        LOG.info("blynk-api update duplicado em %.1fs ignorado: %s", now - hit[0], d["uuid"])
+        return await asyncio.shield(hit[1])
+    fut = asyncio.ensure_future(send_cmd(app, d, "release", "sistema", raw))
+    pend[d["id"]] = (now, fut)
+    return await asyncio.shield(fut)
+
+
 async def h_blynk_update(request: web.Request) -> web.Response:
     d = blynk_device(request)
     if d is None:
@@ -796,7 +816,7 @@ async def h_blynk_update(request: web.Request) -> web.Response:
     if not opens:
         request.app[STORE].event(d["id"], "ignorado", "sistema", f"{raw} (libera com valor {d['open_value']})")
         return web.Response(text="")
-    err = await send_cmd(request.app, d, "release", "sistema", raw)
+    err = await release_once(request.app, d, raw)
     if err == "offline":
         return blynk_err("Device is offline.")
     if err == "bloqueado":
@@ -1722,6 +1742,7 @@ def build_app(store: Store, fwdir: str) -> web.Application:
     os.makedirs(fwdir, exist_ok=True)
     app = web.Application(middlewares=[errors_mw], client_max_size=MAX_FW_BYTES + 65536)
     app[STORE], app[HUB], app[FAILS], app[FWDIR], app[FLASH] = store, Hub(), {}, fwdir, {}
+    app[SYS_DEDUP] = {}
     app.on_startup.append(on_startup)
     app.on_shutdown.append(on_shutdown)
     app.on_cleanup.append(on_cleanup)
