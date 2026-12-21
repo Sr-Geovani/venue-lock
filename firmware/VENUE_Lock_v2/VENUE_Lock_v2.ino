@@ -29,7 +29,7 @@ extern "C" {
 #include <user_interface.h>
 }
 
-#define FW_VERSION      "2.5.1"     // mude a cada nova versão antes de exportar o .bin
+#define FW_VERSION      "2.5.2"     // mude a cada nova versão antes de exportar o .bin
 
 // ============================ CONFIGURAÇÃO FIXA ==============================
 // Gravada no firmware: o instalador NÃO vê nem altera. No portal do ESP só
@@ -122,6 +122,8 @@ bool pulseActive = false;
 uint32_t pulseStart = 0;
 bool relayOn = false;
 bool portalMode = false;
+bool portalRemote = false;  // aberto pelo app: a porta mantém o estado (ninguém no local)
+bool portalReq = false;     // pedido do app: abre no próximo loop, depois de enviar o ACK
 uint32_t portalActivity = 0;
 bool apFallback = false;
 uint32_t wifiDownSince = 0, apIdleSince = 0;
@@ -310,7 +312,7 @@ bool effectivePolicyHold() { return cfg.policy == POLICY_HOLD && cfg.egress; }
 void sendState();
 
 void applyRelay() {
-  bool on = cfg.armed && !pulseActive && !offlineFree && !portalMode;
+  bool on = cfg.armed && !pulseActive && !offlineFree && !(portalMode && !portalRemote);
   if (on == relayOn) return;
   relayOn = on;
   digitalWrite(RELAY_GPIO, (on == (bool)cfg.activeHigh) ? HIGH : LOW);
@@ -371,6 +373,11 @@ String doAction(const String& a, const char* src) {
     if (cfg.armed) { cfg.armed = 0; cfgSave(); }
     pulseActive = false;
     logEvent("unlock", src);
+  } else if (a == "portal") {
+    // Configuração à distância: abre o Wi-Fi VENUE_Lock-xxxxxx por até 5 min sem uso.
+    // A porta continua como está e o botão de dentro segue liberando (ver buttonTick).
+    portalReq = true;
+    return "";
   } else if (a == "reboot") {
     logEvent("reboot", src);
     restartAt = millis() + 600;
@@ -610,7 +617,7 @@ void handleLocalCmd() {
   }
   localFails = 0;
   bool viaAp = web.client().localIP() == WiFi.softAPIP();
-  if (a == "reboot") return localErr(400, "acao_invalida");
+  if (a == "reboot" || a == "portal") return localErr(400, "acao_invalida");
   String err = doAction(a, viaAp ? "ap" : "local");
   if (err.length()) return localErr(409, err.c_str());
   String out; localStatusJson(out);
@@ -900,7 +907,7 @@ void pAdvSave() {
 void pRelayTest() {
   portalActivity = millis();
   if (!requireAdmin()) return;
-  if (!portalMode) return jsonErr(409, "Teste do rele so pelo portal do botao (porta em uso)");
+  if (!portalMode || portalRemote) return jsonErr(409, "Teste do rele so pelo portal do botao (porta em uso)");
   relayTestAh = web.arg("ah") == "0" ? 0 : 1;
   digitalWrite(RELAY_GPIO, relayTestAh ? HIGH : LOW);  // energiza
   relayTestUntil = (millis() + 1500) | 1;
@@ -923,8 +930,9 @@ void pExit() {
   restartAt = millis() + 800;
 }
 
-void startPortal() {
+void startPortal(bool remote) {
   portalMode = true;
+  portalRemote = remote;
   portalActivity = millis();
   firstSetup = !cfg.ssid[0];
   tState = T_IDLE;
@@ -941,7 +949,7 @@ void startPortal() {
   dns.setErrorReplyCode(DNSReplyCode::NoError);
   dns.start(53, "*", WiFi.softAPIP());
   LOGF("[portal] AP %s em http://%s", ap, WiFi.softAPIP().toString().c_str());
-  logEvent("portal", "botao");
+  logEvent("portal", remote ? "app" : "botao");
 }
 
 // ------------------------------------------------------------------ roteamento web
@@ -1098,12 +1106,15 @@ void buttonTick() {
   uint32_t now = millis();
   if (down != last) { last = down; changedAt = now; }
   if (now - changedAt < BTN_DEBOUNCE_MS || down == stable) {
-    if (stable && !longFired && now - pressedAt >= BTN_LONG_MS) { longFired = true; if (!portalMode) startPortal(); }
+    if (stable && !longFired && now - pressedAt >= BTN_LONG_MS) { longFired = true; if (!portalMode) startPortal(false); }
     return;
   }
   stable = down;
   if (down) { pressedAt = now; longFired = false; }
-  else if (!longFired && now - pressedAt < 1500) { if (!portalMode) doAction("release", "botao"); }
+  else if (!longFired && now - pressedAt < 1500) {
+    if (!portalMode) doAction("release", "botao");
+    else if (portalRemote) { pulseActive = true; pulseStart = millis(); applyRelay(); }  // saída continua com o portal remoto
+  }
 #endif
 }
 
@@ -1188,7 +1199,7 @@ void setup() {
   setupWeb();
   if (!provisioned()) {
     LOGF("[boot] sem configuração: portal aberto");
-    startPortal();
+    startPortal(false);
     return;
   }
   deriveDeviceKey();
@@ -1220,6 +1231,8 @@ void loop() {
     delay(50);
     ESP.restart();
   }
+
+  if (portalReq && !portalMode) { portalReq = false; startPortal(true); }
 
   if (portalMode) {
     dns.processNextRequest();

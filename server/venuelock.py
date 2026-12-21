@@ -43,7 +43,7 @@ except ImportError:
     sys.stderr.write("aiohttp não instalado: pip install 'aiohttp>=3.9'\n")
     sys.exit(2)
 
-VERSION = "3.0.1"
+VERSION = "3.0.2"
 LOG = logging.getLogger("venuelock")
 
 USER_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
@@ -53,7 +53,7 @@ FWVER_RE = re.compile(r"^[0-9A-Za-z._-]{1,20}$")
 FW_TAG_RE = re.compile(rb"VLFW:([0-9A-Za-z._-]{1,20}):END")
 OTA_RETRY_S = 3600
 MAX_FW_BYTES = 1024 * 1024
-ACTIONS = ("release", "lock", "unlock", "reboot")
+ACTIONS = ("release", "lock", "unlock", "reboot", "portal")
 POLICIES = ("release", "hold")
 SESSION_TTL = 30 * 86400
 CMD_TIMEOUT = 6.0
@@ -714,6 +714,8 @@ async def h_cmd(request: web.Request) -> web.Response:
     a = b.get("a")
     if a not in ACTIONS:
         raise ValueError(f"a deve ser um de {ACTIONS}")
+    if a == "portal" and role_of(u) == "operator":
+        raise fail(web.HTTPForbidden, "apenas administrador ou dono abre a configuração")
     err = await send_cmd(request.app, d, a, f"app:{u['username']}")
     if err == "offline":
         raise fail(web.HTTPConflict, "dispositivo offline: use o acesso local (mesma rede Wi-Fi)")
@@ -721,6 +723,8 @@ async def h_cmd(request: web.Request) -> web.Response:
         raise fail(web.HTTPGatewayTimeout, "dispositivo não confirmou o comando")
     if err == "bloqueado":
         raise fail(web.HTTPConflict, "porta bloqueada: desbloqueie para abrir")
+    if err == "acao_invalida" and a == "portal":
+        raise fail(web.HTTPConflict, "este dispositivo precisa do firmware 2.5.2 ou mais novo (Atualizar fw)")
     if err:
         raise fail(web.HTTPConflict, f"recusado pelo dispositivo: {err}")
     return web.json_response({"ok": True})

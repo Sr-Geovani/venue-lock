@@ -210,8 +210,9 @@ function signal(r){if(!r)return"—";return r>-60?"Ótimo":r>-70?"Bom":r>-80?"Fr
 async function cmd(d,a,btn){
   if(a==="unlock"&&!confirm(`Deixar "${d.name}" destrancado até alguém trancar?`))return;
   if(a==="reboot"&&!confirm(`Reiniciar "${d.name}"?`))return;
+  if(a==="portal"&&!confirm(`Abrir a configuração de "${d.name}"?\n\nO Wi-Fi aberto VENUE_Lock-… aparece no local por até 5 min sem uso (endereço 192.168.4.1). A porta continua como está e o botão de dentro segue liberando. O ponto fica offline no app até terminar.`))return;
   if(btn)btn.disabled=true;
-  try{await api("POST",`/api/devices/${d.id}/cmd`,{a});toast(a==="release"?`Liberado por ${d.release_ms/1000} s`:a==="lock"?"Trancado":a==="unlock"?"Destrancado":"Comando enviado")}
+  try{await api("POST",`/api/devices/${d.id}/cmd`,{a});toast(a==="release"?`Liberado por ${d.release_ms/1000} s`:a==="lock"?"Trancado":a==="unlock"?"Destrancado":a==="portal"?"Configuração aberta: conecte em VENUE_Lock-… em até 5 min":"Comando enviado")}
   catch(e){toast(e.message)}finally{if(btn)btn.disabled=false}}
 async function setBlocked(d,on,btn){
   if(!confirm(on?`Bloquear "${d.name}"? Ela tranca e recusa abrir pelo sistema, pelo app e pelo acesso local até você desbloquear. O botão físico de dentro continua funcionando.`:`Desbloquear "${d.name}"? Volta a aceitar aberturas do sistema e do app.`))return;
@@ -500,10 +501,11 @@ function settingsView(d){
     el("button",{class:"acc full big",style:"margin-top:16px"},"Salvar ajustes"),
     el("div",{class:"small",id:"saveMsg",style:"margin-top:8px;min-height:18px;text-align:center"}),
     el("div",{class:"section-title"},"Manutenção"),
-    el("div",{class:"actions"},
+    el("div",{class:"actions",style:"grid-template-columns:1fr 1fr"},
       el("button",{type:"button",disabled:!d.online,onclick:e=>cmd(d,"reboot",e.currentTarget)},"Reiniciar"),
       el("button",{type:"button",disabled:!d.online,onclick:async()=>{try{await api("POST",`/api/devices/${d.id}/ota`);toast("Atualização enviada")}catch(e){toast(e.message)}}},"Atualizar fw"),
-      el("button",{type:"button",onclick:()=>window.open(ipUrl(d)||localUrl(d),"_blank")},"Acesso local")),
+      el("button",{type:"button",onclick:()=>window.open(ipUrl(d)||localUrl(d),"_blank")},"Acesso local"),
+      el("button",{type:"button",disabled:!d.online,onclick:e=>cmd(d,"portal",e.currentTarget)},"Abrir configuração")),
     el("div",{class:"small mut",style:"margin-top:10px"},`Firmware ${d.fw||"?"} · IP ${d.ip||"—"} · sinal ${d.rssi?d.rssi+" dBm":"—"}`),
     d.heap?el("div",{class:"small",style:"margin-top:4px;color:"+((d.heap_min||d.heap)<6000?"var(--bad)":(d.heap_min||d.heap)<8000?"var(--warn)":"var(--mut)")},
       `Memória livre ${(d.heap/1024).toFixed(1)} KB · menor desde que ligou ${((d.heap_min||d.heap)/1024).toFixed(1)} KB`+(d.maxblk?` · maior bloco ${(d.maxblk/1024).toFixed(1)} KB`:"")+(d.uptime?` · ligado há ${dur(d.uptime)}`:"")):null,
